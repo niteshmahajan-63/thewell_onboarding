@@ -32,9 +32,18 @@ class ErrorReportingService {
     private static readonly MAX_ERRORS_PER_MINUTE = 5;
     private static readonly CIRCUIT_BREAKER_TIMEOUT = 60000;
     private static readonly ERROR_REPORTING_TIMEOUT = 5000;
-    
+
+    // Known noisy third-party errors that are benign and not actionable from app code.
+    private static readonly IGNORED_ERROR_PATTERNS: RegExp[] = [
+        /Object Not Found Matching Id:\d+, MethodName:update/i, // Stripe.js internal iframe RPC teardown
+    ];
+
     constructor() {
         this.initializeRecordId();
+    }
+
+    private isIgnorableError(message: string): boolean {
+        return ErrorReportingService.IGNORED_ERROR_PATTERNS.some((pattern) => pattern.test(message));
     }
 
     private initializeRecordId(): void {
@@ -107,6 +116,7 @@ class ErrorReportingService {
     }
 
     async reportError(error: Error, context: ErrorContext = {}): Promise<void> {
+        if (this.isIgnorableError(error.message)) return;
         if (!this.checkCircuitBreaker()) return;
 
         try {

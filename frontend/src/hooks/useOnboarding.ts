@@ -68,6 +68,11 @@ export const useOnboarding = (recordId: string) => {
             setCompletedSteps(completedStepIds)
 
         } catch (error) {
+            // Record doesn't exist in Zoho -> treat the link as expired
+            if ((error as { notFound?: boolean })?.notFound) {
+                setDeactivatedLink("true")
+                return
+            }
             console.error('Failed to load onboarding data:', error)
             setError(error instanceof Error ? error.message : 'Failed to load onboarding data')
         } finally {

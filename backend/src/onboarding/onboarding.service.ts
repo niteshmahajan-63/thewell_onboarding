@@ -245,6 +245,12 @@ export class OnboardingService {
 		try {
 			const record = await this.getRecordById(recordId);
 
+			// Deactivated link: frontend shows the expired screen, so skip PandaDoc/Stripe calls
+			if (record.Deactivated_Link === 'true') {
+				this.logger.log(`Record ${recordId} has a deactivated link, skipping further processing`);
+				return { record, steps: [], pandadoc_session_id: null };
+			}
+
 			let pandadoc_session_id = null;
 			if ((record.Agreement_Required === 'Yes') && (record.PandaDoc_ID)) {
 				pandadoc_session_id = await this.pandaDocService.getSigningLink(record.PandaDoc_ID);

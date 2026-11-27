@@ -1,13 +1,17 @@
 import { Controller, Get, Query, Logger, Post, Body } from '@nestjs/common';
 import { OnboardingService } from './onboarding.service';
 import { ApiResponse, createSuccessResponse } from '../common/utils';
-import { GetRecordByIdDto, CompleteStepDto, CreatePaymentIntentDto, CheckPaymentStatusDto, SendSlackMessageDto } from './dto';
+import { GetRecordByIdDto, CompleteStepDto, CheckPaymentStatusDto, SendSlackMessageDto, CalculateSurchargeDto, PayDto } from './dto';
+import { SurchargeService, SurchargeQuote } from './surcharge.service';
 
 @Controller('api/onboarding')
 export class OnboardingController {
 	private readonly logger = new Logger(OnboardingController.name);
 
-	constructor(private readonly onboardingService: OnboardingService) { }
+	constructor(
+		private readonly onboardingService: OnboardingService,
+		private readonly surchargeService: SurchargeService,
+	) { }
 
 	@Get('get-record')
 	async getRecordWithSteps(
@@ -58,15 +62,28 @@ export class OnboardingController {
 		}
 	}
 
-	@Post('create-payment-intent')
-	async createPaymentIntent(
-		@Body() paymentIntentDto: CreatePaymentIntentDto,
-	): Promise<ApiResponse<string>> {
+	@Post('pay')
+	async pay(
+		@Body() dto: PayDto,
+	): Promise<ApiResponse<{ clientSecret: string; status: string }>> {
 		try {
-			const paymentIntent = await this.onboardingService.createPaymentIntent(paymentIntentDto.recordId);
-			return createSuccessResponse(paymentIntent, 'Payment intent created successfully');
+			const result = await this.onboardingService.pay(dto);
+			return createSuccessResponse(result, 'Payment submitted successfully');
 		} catch (error) {
-			this.logger.error(`Failed to create payment intent for record ${paymentIntentDto.recordId}:`, error.message);
+			this.logger.error(`Failed to pay for record ${dto.recordId}:`, error.message);
+			throw error;
+		}
+	}
+
+	@Post('calculate-surcharge')
+	async calculateSurcharge(
+		@Body() dto: CalculateSurchargeDto,
+	): Promise<ApiResponse<SurchargeQuote>> {
+		try {
+			const quote = await this.surchargeService.quote(dto.recordId, dto.confirmationTokenId, dto.yeeldTransactionId);
+			return createSuccessResponse(quote, 'Surcharge calculated successfully');
+		} catch (error) {
+			this.logger.error(`Failed to calculate surcharge for record ${dto.recordId}:`, error.message);
 			throw error;
 		}
 	}

@@ -1,4 +1,4 @@
-import { IsString, IsNotEmpty, IsOptional, IsNumber } from 'class-validator';
+import { IsString, IsNotEmpty, IsOptional, IsNumber, IsInt, Min, IsUrl } from 'class-validator';
 import { Transform } from 'class-transformer';
 
 export class GetRecordByIdDto {
@@ -18,10 +18,39 @@ export class CompleteStepDto {
 	stepId: number;
 }
 
-export class CreatePaymentIntentDto {
+export class PayDto {
 	@IsString()
 	@IsNotEmpty()
 	recordId: string;
+
+	@IsString()
+	@IsNotEmpty()
+	confirmationTokenId: string;
+
+	@IsOptional()
+	@IsString()
+	yeeldTransactionId?: string;
+
+	@IsInt()
+	@Min(0)
+	expectedSurcharge: number;
+
+	@IsUrl({ require_tld: false })
+	returnUrl: string;
+}
+
+export class CalculateSurchargeDto {
+	@IsString()
+	@IsNotEmpty()
+	recordId: string;
+
+	@IsString()
+	@IsNotEmpty()
+	confirmationTokenId: string;
+
+	@IsOptional()
+	@IsString()
+	yeeldTransactionId?: string;
 }
 
 export class CheckPaymentStatusDto {

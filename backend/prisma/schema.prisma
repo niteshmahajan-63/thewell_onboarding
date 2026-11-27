@@ -36,6 +36,7 @@ model Client {
   deactivatedLink            String?  @map("deactivated_link")
   customPandadocURL          String?  @map("custom_pandadoc_url")
   microdepositUrl            Json?    @map("microdeposit_url")
+  zipCode                    String?  @map("zip_code")
 
   @@map("clients")
 }
@@ -64,6 +65,8 @@ model StripePayments {
   invoiceId        String?   @map("invoice_id")
   hostedInvoiceUrl String?   @map("hosted_invoice_url")
   errorMessage     String?   @map("error_message")
+  yeeldTransactionId String?  @map("yeeld_transaction_id")
+  surchargeAmount  Decimal?  @map("surcharge_amount") @db.Decimal(10, 2)
   createdAt        DateTime  @default(now()) @map("created_at")
   updatedAt        DateTime  @updatedAt @map("updated_at")
 

@@ -3,10 +3,14 @@ import type {
     CompleteStepResponse,
     DownloadInvoiceResponse,
     OnboardingRecordResponse,
-    PaymentIntentRequest,
-    PaymentIntentResponse,
-    PaymentStatusResponse
+    ApiEnvelope,
+    CalculateSurchargeRequest,
+    PayRequest,
+    PayResult,
+    PaymentStatusResponse,
+    SurchargeQuote
 } from "../types/onboarding.types";
+import { isAxiosError } from "axios";
 import api from "./api";
 
 export const getOnboardingByRecordId = async (recordId?: string): Promise<OnboardingRecordResponse> => {
@@ -81,37 +85,42 @@ export const completeStep = async (completeStepRequest: CompleteStepRequest): Pr
     }
 };
 
-export const createPaymentIntent = async (paymentIntentRequest: PaymentIntentRequest): Promise<PaymentIntentResponse> => {
+/** Error from an API call, carrying the HTTP status (e.g. 409 when the surcharge changed). */
+export class ApiRequestError extends Error {
+    status?: number;
+
+    constructor(message: string, status?: number) {
+        super(message);
+        this.name = 'ApiRequestError';
+        this.status = status;
+    }
+}
+
+const postForData = async <T>(url: string, body: unknown, fallbackMessage: string, timeout: number): Promise<T> => {
     try {
-        const url = `/onboarding/create-payment-intent`
-        const response = await api.post<PaymentIntentResponse>(url, paymentIntentRequest);
-
+        const response = await api.post<ApiEnvelope<T>>(url, body, { timeout });
         if (!response.data.success) {
-            const errorMessage = response.data.message || "Failed to create payment intent";
-            throw new Error(errorMessage);
+            throw new ApiRequestError(response.data.message || fallbackMessage, response.data.statusCode);
         }
-
-        return response.data;
-    } catch (error: any) {
-        if (error.response?.data) {
-            const apiError = error.response.data;
-            if (!apiError.success) {
-                const errorMessage = apiError.message || "Failed to create payment intent";
-                throw new Error(errorMessage);
-            }
+        return response.data.data;
+    } catch (error: unknown) {
+        if (error instanceof ApiRequestError) {
+            throw error;
         }
-
-        let message = "Something went wrong while creating payment intent";
-        if (error instanceof Error) {
-            message = error.message;
-        } else if (typeof error === "string") {
-            message = error;
-        } else if (typeof error === "object" && error !== null && "message" in error) {
-            message = (error as { message: string }).message;
+        if (isAxiosError<{ message?: string | string[] }>(error)) {
+            const apiMessage = error.response?.data?.message;
+            const message = Array.isArray(apiMessage) ? apiMessage.join(', ') : apiMessage;
+            throw new ApiRequestError(message || fallbackMessage, error.response?.status);
         }
-        throw new Error(message);
+        throw new ApiRequestError(fallbackMessage);
     }
 };
+
+export const calculateSurcharge = (request: CalculateSurchargeRequest): Promise<SurchargeQuote> =>
+    postForData<SurchargeQuote>('/onboarding/calculate-surcharge', request, 'Could not calculate the payment total. Please try again.', 30000);
+
+export const pay = (request: PayRequest): Promise<PayResult> =>
+    postForData<PayResult>('/onboarding/pay', request, 'Payment could not be completed. Please try again.', 60000);
 
 export const downloadReceipt = async (recordId: string): Promise<DownloadInvoiceResponse> => {
     try {

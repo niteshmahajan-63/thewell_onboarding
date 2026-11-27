@@ -23,63 +23,125 @@ export class StripeService {
         }
     }
 
+    private static readonly PAYMENT_METHOD_TYPES: Stripe.InvoiceCreateParams.PaymentSettings.PaymentMethodType[] = ['card', 'us_bank_account', 'customer_balance'];
+    private static readonly CUSTOMER_BALANCE_OPTIONS = {
+        bank_transfer: { type: 'us_bank_transfer' as const },
+        funding_type: 'bank_transfer' as const,
+    };
+
     /**
-     * Creates a payment intent for Stripe Elements
-     * @param recordId The record ID for the payment intent
-     * @param stripeCustomerId The Stripe customer ID
-     * @param amount The amount to be charged in cents
-     * @returns The payment intent client secret and id
+     * Creates and finalizes the onboarding invoice: the setup fee plus, when there is one,
+     * a separate credit card surcharge line. The invoice is paid by our own PaymentIntent
+     * (see createAttachedPaymentIntent), so Stripe does not auto-advance it.
+     * Amounts are in cents.
      */
-    async createPaymentIntent(recordId: string, stripeCustomerId: string, amount: number): Promise<{ client_secret: string, invoice_id: string }> {
+    async createSurchargedInvoice(
+        recordId: string,
+        customerId: string,
+        baseAmount: number,
+        surcharge: number,
+        surchargeRate: number | null,
+        yeeldTransactionId: string | null,
+    ): Promise<Stripe.Invoice> {
         try {
             const invoice = await this.stripe.invoices.create({
-                customer: stripeCustomerId,
+                customer: customerId,
                 collection_method: 'send_invoice',
                 days_until_due: 0,
+                auto_advance: false,
                 metadata: {
                     recordId: recordId,
+                    ...(yeeldTransactionId ? { yeeldTransactionId } : {}),
                 },
                 payment_settings: {
-                    payment_method_types: ['card', 'us_bank_account', 'customer_balance'],
+                    payment_method_types: StripeService.PAYMENT_METHOD_TYPES,
                     payment_method_options: {
-                        customer_balance: {
-                            bank_transfer: {
-                                type: 'us_bank_transfer'
-                            },
-                            funding_type: 'bank_transfer'
-                        }
-                    }
-                }
+                        customer_balance: StripeService.CUSTOMER_BALANCE_OPTIONS,
+                    },
+                },
             });
 
-            if (invoice) {
+            await this.stripe.invoiceItems.create({
+                customer: customerId,
+                amount: baseAmount,
+                currency: 'usd',
+                invoice: invoice.id,
+                description: 'Engagement Setup Fee',
+            });
+
+            if (surcharge > 0) {
                 await this.stripe.invoiceItems.create({
-                    customer: stripeCustomerId,
-                    amount: amount,
+                    customer: customerId,
+                    amount: surcharge,
                     currency: 'usd',
                     invoice: invoice.id,
-                    description: `Engagement Setup Fee`
+                    description: surchargeRate !== null ? `Credit card surcharge (${surchargeRate}%)` : 'Credit card surcharge',
                 });
-
-                const finalizedInvoice = await this.stripe.invoices.finalizeInvoice(invoice.id, {
-                    expand: ['confirmation_secret'],
-                });
-
-                if (finalizedInvoice) {
-                    const client_secret = finalizedInvoice.confirmation_secret.client_secret;
-
-                    return {
-                        client_secret: client_secret,
-                        invoice_id: invoice.id,
-                    };
-                } else {
-                    throw new Error('Failed to finalize invoice');
-                }
-            } else {
-                throw new Error('Failed to create invoice');
             }
+
+            return await this.stripe.invoices.finalizeInvoice(invoice.id, { auto_advance: false });
+        } catch (error) {
+            throw new Error(`Failed to create invoice: ${error.message}`);
+        }
+    }
+
+    /**
+     * Creates an unconfirmed PaymentIntent for the invoice total and attaches it to the invoice,
+     * so the invoice is marked paid when the PaymentIntent succeeds.
+     */
+    async createAttachedPaymentIntent(invoice: Stripe.Invoice, recordId: string, yeeldTransactionId: string | null): Promise<Stripe.PaymentIntent> {
+        try {
+            const paymentIntent = await this.stripe.paymentIntents.create({
+                amount: invoice.amount_due,
+                currency: 'usd',
+                customer: typeof invoice.customer === 'string' ? invoice.customer : invoice.customer.id,
+                payment_method_types: StripeService.PAYMENT_METHOD_TYPES,
+                payment_method_options: {
+                    customer_balance: StripeService.CUSTOMER_BALANCE_OPTIONS,
+                },
+                metadata: {
+                    recordId: recordId,
+                    invoiceId: invoice.id,
+                    ...(yeeldTransactionId ? { yeeldTransactionId } : {}),
+                },
+            });
+
+            await this.stripe.invoices.attachPayment(invoice.id, { payment_intent: paymentIntent.id });
+
+            return paymentIntent;
         } catch (error) {
             throw new Error(`Failed to create payment intent: ${error.message}`);
+        }
+    }
+
+    /**
+     * Confirms a PaymentIntent with a ConfirmationToken from the Payment Element.
+     * Stripe errors (e.g. card declines) are rethrown unchanged so callers can read `type`.
+     */
+    async confirmPaymentIntent(paymentIntentId: string, confirmationTokenId: string, returnUrl: string): Promise<Stripe.PaymentIntent> {
+        return this.stripe.paymentIntents.confirm(paymentIntentId, {
+            confirmation_token: confirmationTokenId,
+            return_url: returnUrl,
+        });
+    }
+
+    async cancelPaymentIntent(paymentIntentId: string): Promise<void> {
+        try {
+            await this.stripe.paymentIntents.cancel(paymentIntentId);
+        } catch (error) {
+            throw new Error(`Failed to cancel payment intent: ${error.message}`);
+        }
+    }
+
+    /** Voids the invoice if it is still open; does nothing otherwise. */
+    async voidUnpaidInvoice(invoiceId: string): Promise<void> {
+        try {
+            const invoice = await this.stripe.invoices.retrieve(invoiceId);
+            if (invoice.status === 'open') {
+                await this.stripe.invoices.voidInvoice(invoiceId);
+            }
+        } catch (error) {
+            throw new Error(`Failed to void invoice: ${error.message}`);
         }
     }
 
@@ -108,6 +170,14 @@ export class StripeService {
             }
         } catch (error) {
             throw new Error(`Failed to retrieve payment method: ${error.message}`);
+        }
+    }
+
+    async retrieveConfirmationToken(confirmationTokenId: string): Promise<Stripe.ConfirmationToken> {
+        try {
+            return await this.stripe.confirmationTokens.retrieve(confirmationTokenId);
+        } catch (error) {
+            throw new Error(`Failed to retrieve confirmation token: ${error.message}`);
         }
     }
 

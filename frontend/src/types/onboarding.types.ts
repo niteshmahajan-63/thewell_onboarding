@@ -80,16 +80,40 @@ export interface CompleteStepResponse {
     };
 }
 
-export interface PaymentIntentRequest {
-    recordId: string;
+/** All amounts are integer cents. */
+export interface SurchargeQuote {
+    baseAmount: number;
+    surcharge: number;
+    total: number;
+    surchargeRate: number | null;
+    yeeldTransactionId: string | null;
 }
 
-export interface PaymentIntentResponse {
+export interface CalculateSurchargeRequest {
+    recordId: string;
+    confirmationTokenId: string;
+    yeeldTransactionId?: string;
+}
+
+export interface PayRequest {
+    recordId: string;
+    confirmationTokenId: string;
+    yeeldTransactionId?: string;
+    expectedSurcharge: number;
+    returnUrl: string;
+}
+
+export interface PayResult {
+    clientSecret: string;
+    status: string;
+}
+
+export interface ApiEnvelope<T> {
     success: boolean;
     message: string;
     timestamp: string;
     statusCode: number;
-    data: string;
+    data: T;
 }
 
 export interface DownloadInvoiceResponse {

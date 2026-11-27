@@ -2,9 +2,9 @@ import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { io, Socket } from 'socket.io-client';
 import { Button } from './ui/button'
 import { useOnboardingContext } from '../contexts/OnboardingContext'
-import { checkPaymentStatus, createPaymentIntent, downloadInvoice } from '../services/onboardingService'
+import { ApiRequestError, calculateSurcharge, checkPaymentStatus, downloadInvoice, pay } from '../services/onboardingService'
 import PaymentStatusModal from './PaymentStatusModal'
-import type { PaymentIntentRequest } from '../types/onboarding.types'
+import type { SurchargeQuote } from '../types/onboarding.types'
 import {
     Elements,
     useStripe,
@@ -33,6 +33,21 @@ interface Appearance extends StripeAppearance {
 }
 
 const stripePromise = loadStripe(env.STRIPE_PUBLISHABLE_KEY);
+
+const PAYMENT_METHOD_TYPES = ['card', 'us_bank_account', 'customer_balance'];
+
+const SURCHARGE_UNAVAILABLE_MESSAGE =
+    'We could not calculate the credit card surcharge right now. Please try again, or pay with a debit card, ACH or bank transfer.';
+
+const paymentErrorMessage = (err: unknown): string => {
+    if (err instanceof ApiRequestError && err.status === 503) {
+        return SURCHARGE_UNAVAILABLE_MESSAGE;
+    }
+    return err instanceof Error ? err.message : 'An unexpected payment error occurred.';
+};
+
+const formatCents = (cents: number) =>
+    (cents / 100).toLocaleString('en-US', { style: 'currency', currency: 'USD' });
 
 const appearance: Appearance = {
     theme: 'flat',
@@ -85,6 +100,10 @@ const CheckoutForm: React.FC<CheckoutFormProps> = ({ handleStepComplete, recordI
     const [showStatusModal, setShowStatusModal] = useState(false);
     const [socketConnected, setSocketConnected] = useState(false);
     const [isPaymentElementReady, setIsPaymentElementReady] = useState(false);
+    const [step, setStep] = useState<'entry' | 'review'>('entry');
+    const [quote, setQuote] = useState<SurchargeQuote | null>(null);
+    const [confirmationTokenId, setConfirmationTokenId] = useState<string | null>(null);
+    const yeeldTransactionIdRef = useRef<string | null>(null);
     const stripe = useStripe();
     const elements = useElements();
     const socketRef = useRef<Socket | null>(null);
@@ -174,6 +193,94 @@ const CheckoutForm: React.FC<CheckoutFormProps> = ({ handleStepComplete, recordI
         };
     }, [recordId]);
 
+    const resetToEntry = () => {
+        setStep('entry');
+        setQuote(null);
+        setConfirmationTokenId(null);
+    };
+
+    const applyPaymentStatus = (status: string, nextActionType?: string) => {
+        switch (status) {
+            case 'succeeded':
+                setMessage('Payment successful!');
+                setPaymentStatus('succeeded');
+                setShowStatusModal(true);
+                if (handleStepComplete) {
+                    handleStepComplete(true);
+                }
+                break;
+
+            case 'processing':
+                setMessage('Processing your payment – please don’t refresh or close this window.');
+                setPaymentStatus('processing');
+                setShowStatusModal(true);
+                break;
+
+            case 'requires_action':
+                if (nextActionType === 'verify_with_microdeposits') {
+                    setnextAction(true);
+                }
+                break;
+
+            default:
+                setMessage(`Payment status: ${status}`);
+                setShowStatusModal(true);
+                break;
+        }
+    };
+
+    const showFailure = (errorMessage: string) => {
+        setMessage(errorMessage);
+        setShowStatusModal(true);
+        setPaymentStatus('failed');
+    };
+
+    const submitPayment = async (tokenId: string, currentQuote: SurchargeQuote) => {
+        if (!stripe) {
+            return;
+        }
+
+        try {
+            const result = await pay({
+                recordId,
+                confirmationTokenId: tokenId,
+                yeeldTransactionId: currentQuote.yeeldTransactionId ?? undefined,
+                expectedSurcharge: currentQuote.surcharge,
+                returnUrl: window.location.href,
+            });
+
+            if (result.status !== 'requires_action') {
+                applyPaymentStatus(result.status);
+                return;
+            }
+
+            const { paymentIntent: pending } = await stripe.retrievePaymentIntent(result.clientSecret);
+            if (pending?.next_action?.type === 'verify_with_microdeposits') {
+                applyPaymentStatus('requires_action', 'verify_with_microdeposits');
+                return;
+            }
+
+            const { error, paymentIntent } = await stripe.handleNextAction({ clientSecret: result.clientSecret });
+            if (error) {
+                resetToEntry();
+                showFailure(error.message || 'Payment authentication failed.');
+                return;
+            }
+            if (paymentIntent) {
+                applyPaymentStatus(paymentIntent.status, paymentIntent.next_action?.type);
+            }
+        } catch (err) {
+            console.error('Payment error:', err);
+            // A ConfirmationToken is single-use, so any retry starts again from the Payment Element.
+            resetToEntry();
+            if (err instanceof ApiRequestError && err.status === 409) {
+                showFailure('The payment total changed. Please review it and click Pay again.');
+                return;
+            }
+            showFailure(paymentErrorMessage(err));
+        }
+    };
+
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
 
@@ -186,74 +293,58 @@ const CheckoutForm: React.FC<CheckoutFormProps> = ({ handleStepComplete, recordI
         setShowStatusModal(false);
 
         try {
-            const { error, paymentIntent } = await stripe.confirmPayment({
+            if (step === 'review' && quote && confirmationTokenId) {
+                await submitPayment(confirmationTokenId, quote);
+                return;
+            }
+
+            const { error: submitError } = await elements.submit();
+            if (submitError) {
+                return;
+            }
+
+            const { error, confirmationToken } = await stripe.createConfirmationToken({
                 elements,
-                confirmParams: {
-                    return_url: window.location.href,
+                params: {
                     payment_method_data: {
                         billing_details: {
                             email: email,
                         }
-                    }
+                    },
+                    return_url: window.location.href,
                 },
-                redirect: 'if_required',
             });
 
-            if (error) {
-                setMessage(error.message || 'An unexpected error occurred.');
-                setIsLoading(false);
-                setShowStatusModal(true);
-                setPaymentStatus('failed');
+            if (error || !confirmationToken) {
+                showFailure(error?.message || 'An unexpected error occurred.');
                 return;
             }
 
-            if (paymentIntent) {
-                switch (paymentIntent.status) {
-                    case 'succeeded':
-                        setMessage('Payment successful!');
-                        setPaymentStatus('succeeded');
-                        setShowStatusModal(true);
-                        if (handleStepComplete) {
-                            handleStepComplete(true);
-                        }
-                        setIsLoading(false);
-                        break;
-
-                    case 'processing': {
-                    const processingMessage = `Processing your payment – please don’t refresh or close this window.`;
-                        setMessage(processingMessage);
-                        setPaymentStatus('processing');
-                        setShowStatusModal(true);
-                        setIsLoading(false);
-                        break;
-                    }
-
-                    case 'requires_action':
-                        if (paymentIntent.next_action?.type === 'verify_with_microdeposits') {
-                            setnextAction(true);
-                        }
-                        setIsLoading(false);
-                        break;
-
-                    default:
-                        setMessage(`Payment status: ${paymentIntent.status}`);
-                        setShowStatusModal(true);
-                        setIsLoading(false);
-                        break;
-                }
+            const newQuote = await calculateSurcharge({
+                recordId,
+                confirmationTokenId: confirmationToken.id,
+                yeeldTransactionId: yeeldTransactionIdRef.current ?? undefined,
+            });
+            if (newQuote.yeeldTransactionId) {
+                yeeldTransactionIdRef.current = newQuote.yeeldTransactionId;
             }
-        } catch (err) {
-            const errorMessage = err instanceof Error
-                ? err.message
-                : 'An unexpected payment error occurred.';
 
-            console.error('Stripe confirmPayment error:', err);
-            setMessage(errorMessage);
+            if (newQuote.surcharge > 0) {
+                setQuote(newQuote);
+                setConfirmationTokenId(confirmationToken.id);
+                setStep('review');
+                return;
+            }
+
+            await submitPayment(confirmationToken.id, newQuote);
+        } catch (err) {
+            console.error('Payment error:', err);
+            showFailure(paymentErrorMessage(err));
+        } finally {
             setIsLoading(false);
-            setShowStatusModal(true);
-            setPaymentStatus('failed');
         }
     };
+
 
     const handleCloseModal = () => {
         setShowStatusModal(false);
@@ -265,7 +356,7 @@ const CheckoutForm: React.FC<CheckoutFormProps> = ({ handleStepComplete, recordI
 
     return (
         <form onSubmit={handleSubmit} className="w-full">
-            <div className="mb-4 sm:mb-6 max-w-lg mx-auto">
+            <div className={`mb-4 sm:mb-6 max-w-lg mx-auto ${step === 'review' ? 'hidden' : ''}`}>
                 <div className="border border-gray-300 rounded-md p-3 sm:p-4 bg-white shadow-sm transition-all hover:shadow">
                     <PaymentElement
                         onReady={() => setIsPaymentElementReady(true)}
@@ -282,10 +373,50 @@ const CheckoutForm: React.FC<CheckoutFormProps> = ({ handleStepComplete, recordI
                                 }
                             },
                             paymentMethodOrder: ['card', 'us_bank_account'],
+                            // Link (and the Klarna it offers as a funding source) would confirm as type `link`,
+                            // which our PaymentIntent does not accept and which would skip the credit card surcharge.
+                            wallets: { link: 'never' },
                         }}
                     />
                 </div>
+                <p className="mt-3 text-xs text-gray-500 leading-relaxed">
+                    A surcharge applies to credit card payments only and does not exceed our cost of card acceptance.
+                    There is no surcharge for debit cards, ACH or bank transfer. The exact amount is shown before you pay.
+                </p>
             </div>
+
+            {step === 'review' && quote && (
+                <div className="mb-4 sm:mb-6 max-w-lg mx-auto border border-gray-300 rounded-md p-3 sm:p-4 bg-white shadow-sm">
+                    <h2 className="text-sm font-semibold text-gray-900 mb-3">Review your payment</h2>
+                    <dl className="space-y-2 text-sm">
+                        <div className="flex justify-between">
+                            <dt className="text-gray-600">Engagement Setup Fee</dt>
+                            <dd className="text-gray-900">{formatCents(quote.baseAmount)}</dd>
+                        </div>
+                        <div className="flex justify-between">
+                            <dt className="text-gray-600">
+                                Credit card surcharge{quote.surchargeRate !== null ? ` (${quote.surchargeRate}%)` : ''}
+                            </dt>
+                            <dd className="text-gray-900">{formatCents(quote.surcharge)}</dd>
+                        </div>
+                        <div className="flex justify-between border-t border-gray-200 pt-2 font-semibold">
+                            <dt className="text-gray-900">Total</dt>
+                            <dd className="text-gray-900">{formatCents(quote.total)}</dd>
+                        </div>
+                    </dl>
+                    <p className="mt-3 text-xs text-gray-500 leading-relaxed">
+                        This surcharge applies because you are paying with a credit card. Pay with a debit card, ACH or bank transfer to avoid it.
+                    </p>
+                    <button
+                        type="button"
+                        onClick={resetToEntry}
+                        disabled={isLoading}
+                        className="mt-3 text-sm font-medium underline text-gray-700 hover:text-gray-900 disabled:opacity-50"
+                    >
+                        Change payment method
+                    </button>
+                </div>
+            )}
 
             {showStatusModal && paymentStatus !== 'idle' && message && (
                 <PaymentStatusModal
@@ -326,7 +457,7 @@ const CheckoutForm: React.FC<CheckoutFormProps> = ({ handleStepComplete, recordI
                             </svg>
                             <span>Processing...</span>
                         </span>
-                    ) : 'Pay Now'}
+                    ) : step === 'review' && quote ? `Pay ${formatCents(quote.total)}` : 'Pay Now'}
                 </Button>
             </div>
         </form>
@@ -334,36 +465,17 @@ const CheckoutForm: React.FC<CheckoutFormProps> = ({ handleStepComplete, recordI
 };
 
 const StripeCheckout: React.FC<StripeCheckoutProps> = ({ handleStepComplete }) => {
-    const [clientSecret, setClientSecret] = useState<string | null>(null);
-    const [error, setError] = useState<string | null>(null);
     const { recordId, companyName, amount, email } = useOnboardingContext();
-
-    useEffect(() => {
-        if (recordId) {
-            const fetchPaymentIntent = async () => {
-                try {
-                    const request: PaymentIntentRequest = { recordId };
-                    const response = await createPaymentIntent(request);
-
-                    if (response.data) {
-                        setClientSecret(response.data);
-                    } else {
-                        setError('No client secret returned from the server');
-                    }
-                } catch (err) {
-                    setError('Failed to initialize payment process. Please try again.');
-                    console.error('Stripe payment intent error:', err);
-                }
-            };
-
-            fetchPaymentIntent();
-        }
-    }, [recordId]);
+    const amountInCents = Math.round(Number(amount) * 100);
+    const hasValidAmount = Number.isFinite(amountInCents) && amountInCents > 0;
 
     const options: StripeElementsOptions = useMemo(() => ({
-        clientSecret: clientSecret || '',
+        mode: 'payment',
+        amount: hasValidAmount ? amountInCents : 0,
+        currency: 'usd',
+        paymentMethodTypes: PAYMENT_METHOD_TYPES,
         appearance,
-    }), [clientSecret]);
+    }), [amountInCents, hasValidAmount]);
 
     const handleDownloadInvoice = async () => {
         try {
@@ -448,23 +560,8 @@ const StripeCheckout: React.FC<StripeCheckoutProps> = ({ handleStepComplete }) =
                         </p>
                     </div>
 
-                    {/* Error Message */}
-                    {error && (
-                        <div className="p-2 sm:p-3 mb-4 rounded-lg bg-red-50 border border-red-200 text-red-700">
-                            <div className="flex items-start">
-                                <svg className="h-3 w-3 sm:h-4 sm:w-4 text-red-400 mr-2 mt-0.5 flex-shrink-0" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor">
-                                    <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM8.707 7.293a1 1 0 00-1.414 1.414L8.586 10l-1.293 1.293a1 1 0 101.414 1.414L10 11.414l1.293 1.293a1 1 0 001.414-1.414L11.414 10l1.293-1.293a1 1 0 00-1.414-1.414L10 8.586 8.707 7.293z" clipRule="evenodd" />
-                                </svg>
-                                <div>
-                                    <span className="font-medium text-xs sm:text-sm">Payment Error</span>
-                                    <p className="mt-1 text-xs sm:text-sm">{error}</p>
-                                </div>
-                            </div>
-                        </div>
-                    )}
-
                     {/* Payment Form */}
-                    {!clientSecret ? (
+                    {!hasValidAmount ? (
                         <div className="flex flex-col items-center justify-center py-4 sm:py-6">
                             <div className="relative">
                                 <div className="animate-spin rounded-full h-5 w-5 sm:h-6 sm:w-6 border-2 border-gray-200 border-t-well-gold"></div>

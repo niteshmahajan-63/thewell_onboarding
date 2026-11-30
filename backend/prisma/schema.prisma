@@ -54,7 +54,7 @@ model CalendlyBookings {
 model StripePayments {
   id               Int       @id @default(autoincrement())
   zohoRecordId     String    @unique @map("zoho_record_id")
-  clientSecret     String    @unique @map("client_secret")
+  clientSecret     String?   @unique @map("client_secret")
   customerId       String    @map("customer_id")
   paymentDate      DateTime? @map("payment_date")
   paymentStatus    String?   @map("payment_status")
@@ -67,6 +67,7 @@ model StripePayments {
   errorMessage     String?   @map("error_message")
   yeeldTransactionId String?  @map("yeeld_transaction_id")
   surchargeAmount  Decimal?  @map("surcharge_amount") @db.Decimal(10, 2)
+  surchargePercentage Decimal? @map("surcharge_percentage") @db.Decimal(5, 2)
   createdAt        DateTime  @default(now()) @map("created_at")
   updatedAt        DateTime  @updatedAt @map("updated_at")
 

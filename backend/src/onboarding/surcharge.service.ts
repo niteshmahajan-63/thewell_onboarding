@@ -67,6 +67,13 @@ export class SurchargeService {
 		};
 	}
 
+	/** Quote for methods that are never surcharged (ACH, bank transfer): the record amount only. */
+	async baseQuote(recordId: string): Promise<SurchargeQuote> {
+		const record = await this.getRecord(recordId);
+		const baseAmount = this.toBaseAmount(record, recordId);
+		return { baseAmount, surcharge: 0, total: baseAmount, surchargeRate: null, yeeldTransactionId: null };
+	}
+
 	private async getRecord(recordId: string): Promise<any> {
 		const record = await this.onboardingRepository.findRecordById(recordId);
 		if (!record) {

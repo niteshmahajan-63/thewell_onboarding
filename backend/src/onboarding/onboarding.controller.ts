@@ -1,7 +1,7 @@
 import { Controller, Get, Query, Logger, Post, Body } from '@nestjs/common';
-import { OnboardingService } from './onboarding.service';
+import { OnboardingService, PreparedInvoice } from './onboarding.service';
 import { ApiResponse, createSuccessResponse } from '../common/utils';
-import { GetRecordByIdDto, CompleteStepDto, CheckPaymentStatusDto, SendSlackMessageDto, CalculateSurchargeDto, PayDto } from './dto';
+import { GetRecordByIdDto, CompleteStepDto, CheckPaymentStatusDto, SendSlackMessageDto, CalculateSurchargeDto, PayDto, PrepareInvoiceDto } from './dto';
 import { SurchargeService, SurchargeQuote } from './surcharge.service';
 
 @Controller('api/onboarding')
@@ -71,6 +71,19 @@ export class OnboardingController {
 			return createSuccessResponse(result, 'Payment submitted successfully');
 		} catch (error) {
 			this.logger.error(`Failed to pay for record ${dto.recordId}:`, error.message);
+			throw error;
+		}
+	}
+
+	@Post('prepare-invoice')
+	async prepareInvoice(
+		@Body() dto: PrepareInvoiceDto,
+	): Promise<ApiResponse<PreparedInvoice>> {
+		try {
+			const result = await this.onboardingService.prepareInvoice(dto);
+			return createSuccessResponse(result, 'Invoice prepared successfully');
+		} catch (error) {
+			this.logger.error(`Failed to prepare invoice for record ${dto.recordId}:`, error.message);
 			throw error;
 		}
 	}

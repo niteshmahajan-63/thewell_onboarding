@@ -6,6 +6,8 @@ import type {
     ApiEnvelope,
     CalculateSurchargeRequest,
     PayRequest,
+    PrepareInvoiceRequest,
+    PreparedInvoice,
     PayResult,
     PaymentStatusResponse,
     SurchargeQuote
@@ -118,6 +120,9 @@ const postForData = async <T>(url: string, body: unknown, fallbackMessage: strin
 
 export const calculateSurcharge = (request: CalculateSurchargeRequest): Promise<SurchargeQuote> =>
     postForData<SurchargeQuote>('/onboarding/calculate-surcharge', request, 'Could not calculate the payment total. Please try again.', 30000);
+
+export const prepareInvoice = (request: PrepareInvoiceRequest): Promise<PreparedInvoice> =>
+    postForData<PreparedInvoice>('/onboarding/prepare-invoice', request, 'Could not prepare your invoice. Please try again.', 30000);
 
 export const pay = (request: PayRequest): Promise<PayResult> =>
     postForData<PayResult>('/onboarding/pay', request, 'Payment could not be completed. Please try again.', 60000);

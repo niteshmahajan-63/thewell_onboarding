@@ -1,6 +1,9 @@
 import { Injectable } from "@nestjs/common";
 import Stripe from 'stripe';
 
+/** metadata.source on invoices created by the surcharge flow; only these are reused as the due invoice. */
+export const INVOICE_SOURCE_TAG = 'onboarding-surcharge';
+
 @Injectable()
 export class StripeService {
     private stripe: Stripe;
@@ -51,6 +54,7 @@ export class StripeService {
                 auto_advance: false,
                 metadata: {
                     recordId: recordId,
+                    source: INVOICE_SOURCE_TAG,
                     ...(yeeldTransactionId ? { yeeldTransactionId } : {}),
                 },
                 payment_settings: {

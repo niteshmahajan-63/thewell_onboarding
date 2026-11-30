@@ -81,6 +81,9 @@ export class ZohoUpdateService {
                     Payment: '',
                     Payment_Status: response.paymentStatus,
                     Stripe_Payment_Completed: 'Yes',
+                    // Credit card surcharge on this payment; 0 for debit, ACH and bank transfer.
+                    Surcharge_Amount: Number(response.surchargeAmount ?? 0),
+                    Surcharge_Percentage: Number(response.surchargePercentage ?? 0),
                 };
                 await this.zohoService.updateRecord(recordId, payload);
             }

@@ -95,6 +95,20 @@ export interface CalculateSurchargeRequest {
     yeeldTransactionId?: string;
 }
 
+export type PaymentMethodChoice = 'card' | 'us_bank_account' | 'customer_balance';
+
+export interface PrepareInvoiceRequest {
+    recordId: string;
+    method: PaymentMethodChoice;
+    confirmationTokenId?: string;
+    yeeldTransactionId?: string;
+}
+
+export interface PreparedInvoice {
+    quote: SurchargeQuote;
+    invoiceId: string;
+}
+
 export interface PayRequest {
     recordId: string;
     confirmationTokenId: string;

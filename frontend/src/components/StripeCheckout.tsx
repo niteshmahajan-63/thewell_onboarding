@@ -31,6 +31,8 @@ interface PaymentStatusApi {
 interface CheckoutFormProps {
     recordId: string;
     email: string;
+    /** Zoho zip code, sent to Stripe as the billing ZIP so the Payment Element does not ask for one. */
+    zipCode: string | null;
     method: PaymentMethodChoice;
     status: PaymentStatusApi;
     yeeldTransactionIdRef: React.MutableRefObject<string | null>;
@@ -282,10 +284,13 @@ const usePaymentStatus = (recordId: string, handleStepComplete: (completed: bool
     return { message, paymentStatus, showStatusModal, applyPaymentStatus, showFailure, clearStatus };
 };
 
-/** Steps 2-4: the Stripe form for the chosen method, then (credit card with a surcharge only) the review. */
+/** Steps 2-4: the Stripe form for the chosen method, then (card only, with or without a surcharge) the review. */
 const CheckoutForm: React.FC<CheckoutFormProps> = ({
-    recordId, email, method, status, yeeldTransactionIdRef, onChangeMethod, onInvoicePrepared,
+    recordId, email, zipCode, method, status, yeeldTransactionIdRef, onChangeMethod, onInvoicePrepared,
 }) => {
+    // Zoho is the only source of the ZIP (it also drives the surcharge), so Stripe's own Country/ZIP
+    // fields are hidden and the Zoho values are passed instead. Without a Zoho ZIP, Stripe asks as before.
+    const useZohoAddress = Boolean(zipCode);
     const [isLoading, setIsLoading] = useState(false);
     const [isPaymentElementReady, setIsPaymentElementReady] = useState(false);
     const [step, setStep] = useState<'details' | 'review'>('details');
@@ -374,6 +379,9 @@ const CheckoutForm: React.FC<CheckoutFormProps> = ({
                     payment_method_data: {
                         billing_details: {
                             email: email,
+                            ...(useZohoAddress && zipCode
+                                ? { address: { country: 'US', postal_code: zipCode } }
+                                : {}),
                         }
                     },
                     return_url: window.location.href,
@@ -403,14 +411,11 @@ const CheckoutForm: React.FC<CheckoutFormProps> = ({
                 yeeldTransactionIdRef.current = prepared.quote.yeeldTransactionId;
             }
 
-            if (prepared.quote.surcharge > 0) {
-                setQuote(prepared.quote);
-                setConfirmationTokenId(confirmationToken.id);
-                setStep('review');
-                return;
-            }
-
-            await submitPayment(confirmationToken.id, 0, prepared.quote.yeeldTransactionId);
+            // Every card payment gets the review, even with no surcharge, so the customer sees the total
+            // and can download the invoice before paying.
+            setQuote(prepared.quote);
+            setConfirmationTokenId(confirmationToken.id);
+            setStep('review');
         } catch (err) {
             console.error('Payment error:', err);
             showFailure(paymentErrorMessage(err));
@@ -448,7 +453,10 @@ const CheckoutForm: React.FC<CheckoutFormProps> = ({
                             },
                             fields: {
                                 billingDetails: {
-                                    email: 'never'
+                                    email: 'never',
+                                    ...(useZohoAddress
+                                        ? { address: { country: 'never', postalCode: 'never' } }
+                                        : {}),
                                 }
                             },
                             // Link (and the Klarna it offers as a funding source) would confirm as type `link`,
@@ -472,21 +480,25 @@ const CheckoutForm: React.FC<CheckoutFormProps> = ({
                             <dt className="text-gray-600">Engagement Setup Fee</dt>
                             <dd className="text-gray-900">{formatCents(quote.baseAmount)}</dd>
                         </div>
-                        <div className="flex justify-between">
-                            <dt className="text-gray-600">
-                                Credit card surcharge{quote.surchargeRate !== null ? ` (${quote.surchargeRate}%)` : ''}
-                            </dt>
-                            <dd className="text-gray-900">{formatCents(quote.surcharge)}</dd>
-                        </div>
+                        {quote.surcharge > 0 && (
+                            <div className="flex justify-between">
+                                <dt className="text-gray-600">
+                                    Credit card surcharge{quote.surchargeRate !== null ? ` (${quote.surchargeRate}%)` : ''}
+                                </dt>
+                                <dd className="text-gray-900">{formatCents(quote.surcharge)}</dd>
+                            </div>
+                        )}
                         <div className="flex justify-between border-t border-gray-200 pt-2 font-semibold">
                             <dt className="text-gray-900">Total</dt>
                             <dd className="text-gray-900">{formatCents(quote.total)}</dd>
                         </div>
                     </dl>
-                    <p className="mt-3 text-xs text-gray-500 leading-relaxed">
-                        This surcharge applies because you are paying with a credit card. It does not exceed our cost of card acceptance.
-                        Pay with a debit card, ACH or bank transfer to avoid it.
-                    </p>
+                    {quote.surcharge > 0 && (
+                        <p className="mt-3 text-xs text-gray-500 leading-relaxed">
+                            This surcharge applies because you are paying with a credit card. It does not exceed our cost of card acceptance.
+                            Pay with a debit card, ACH or bank transfer to avoid it.
+                        </p>
+                    )}
                     <button
                         type="button"
                         onClick={onChangeMethod}
@@ -506,33 +518,6 @@ const CheckoutForm: React.FC<CheckoutFormProps> = ({
         </form>
     );
 };
-
-/** Popup for Download Invoice messages (e.g. no invoice yet before a payment method is chosen). */
-const InvoiceNoticeModal: React.FC<{ message: string; onClose: () => void }> = ({ message, onClose }) => (
-    <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50" role="dialog" aria-modal="true" onClick={onClose}>
-        <div className="bg-white rounded-lg p-6 max-w-md w-full mx-4 relative" onClick={(e) => e.stopPropagation()}>
-            <div className="flex flex-col items-center space-y-4 text-center">
-                <div className="w-16 h-16 flex items-center justify-center rounded-full bg-[#F7F4EA]">
-                    <svg className="w-8 h-8 text-[#BE9E44]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path>
-                    </svg>
-                </div>
-                <h3 className="text-xl font-semibold text-[#967D35]">Invoice not ready yet</h3>
-                <p className="text-gray-600 text-sm">{message}</p>
-                <button
-                    type="button"
-                    className="mt-2 px-4 py-2 rounded text-white transition"
-                    style={{ backgroundColor: '#BE9E44' }}
-                    onMouseOver={(e) => e.currentTarget.style.backgroundColor = '#967D35'}
-                    onMouseOut={(e) => e.currentTarget.style.backgroundColor = '#BE9E44'}
-                    onClick={onClose}
-                >
-                    OK
-                </button>
-            </div>
-        </div>
-    </div>
-);
 
 /** Step 1: our own payment method screen. */
 const PaymentMethodSelector: React.FC<{
@@ -572,13 +557,12 @@ const PaymentMethodSelector: React.FC<{
 );
 
 const StripeCheckout: React.FC<StripeCheckoutProps> = ({ handleStepComplete }) => {
-    const { recordId, companyName, amount, email } = useOnboardingContext();
+    const { recordId, companyName, amount, email, zipCode } = useOnboardingContext();
     const amountInCents = Math.round(Number(amount) * 100);
     const hasValidAmount = Number.isFinite(amountInCents) && amountInCents > 0;
     const [method, setMethod] = useState<PaymentMethodChoice | null>(null);
     const [selectedMethod, setSelectedMethod] = useState<PaymentMethodChoice>('card');
     const [isPreparing, setIsPreparing] = useState(false);
-    const [invoiceNotice, setInvoiceNotice] = useState<string | null>(null);
     // The method the current due invoice was prepared for in this visit. The invoice is only offered
     // for the method on screen, so an earlier ACH invoice is not downloaded on the card step.
     const [invoiceReadyFor, setInvoiceReadyFor] = useState<PaymentMethodChoice | null>(null);
@@ -602,7 +586,6 @@ const StripeCheckout: React.FC<StripeCheckoutProps> = ({ handleStepComplete }) =
             try {
                 await prepareInvoice({ recordId, method: selectedMethod });
                 setInvoiceReadyFor(selectedMethod);
-                setInvoiceNotice(null);
             } catch (err) {
                 console.error('Prepare invoice error:', err);
                 status.showFailure(paymentErrorMessage(err));
@@ -614,26 +597,20 @@ const StripeCheckout: React.FC<StripeCheckoutProps> = ({ handleStepComplete }) =
         setMethod(selectedMethod);
     };
 
+    // Download Invoice is shown only once a due invoice exists for the method on screen.
+    const isInvoiceReady = method !== null && invoiceReadyFor === method;
+
     const handleDownloadInvoice = async () => {
-        if (method === null) {
-            setInvoiceNotice('Choose a payment method to get your invoice.');
-            return;
-        }
-        if (invoiceReadyFor !== method) {
-            setInvoiceNotice('Enter your card details and click Continue to get your invoice.');
-            return;
-        }
+        if (!isInvoiceReady) return;
         try {
             const data = await downloadInvoice(recordId);
             if (data?.data) {
-                setInvoiceNotice(null);
                 window.open(data.data, '_blank');
             } else {
-                setInvoiceNotice('Could not download the invoice. Please contact support.');
+                console.error('Download invoice returned no URL');
             }
         } catch (err) {
             console.error('Error downloading invoice:', err);
-            setInvoiceNotice(err instanceof Error ? err.message : 'Could not download the invoice.');
         }
     };
 
@@ -675,6 +652,7 @@ const StripeCheckout: React.FC<StripeCheckoutProps> = ({ handleStepComplete }) =
                                 alt="Visual Card"
                                 className="w-full max-w-[30rem] h-auto aspect-[16/9] object-cover rounded-2xl shadow-2xl border border-white/20 bg-white/10 backdrop-blur-sm"
                             />
+                            {isInvoiceReady && (
                             <button
                                 className="absolute top-4 left-1/2 transform -translate-x-1/2 px-3 sm:px-4 py-1.5 sm:py-2 rounded-full shadow-lg transition-all duration-200 text-sm sm:text-base font-medium"
                                 style={{
@@ -688,6 +666,7 @@ const StripeCheckout: React.FC<StripeCheckoutProps> = ({ handleStepComplete }) =
                             >
                                 Download Invoice
                             </button>
+                            )}
                         </div>
                     </div>
                 </div>
@@ -730,22 +709,16 @@ const StripeCheckout: React.FC<StripeCheckoutProps> = ({ handleStepComplete }) =
                                     <CheckoutForm
                                         recordId={recordId}
                                         email={email || ''}
+                                        zipCode={zipCode}
                                         method={method}
                                         status={status}
                                         yeeldTransactionIdRef={yeeldTransactionIdRef}
                                         onChangeMethod={() => setMethod(null)}
-                                        onInvoicePrepared={() => {
-                                            setInvoiceReadyFor('card');
-                                            setInvoiceNotice(null);
-                                        }}
+                                        onInvoicePrepared={() => setInvoiceReadyFor('card')}
                                     />
                                 </Elements>
                             )}
                         </div>
-                    )}
-
-                    {invoiceNotice && (
-                        <InvoiceNoticeModal message={invoiceNotice} onClose={() => setInvoiceNotice(null)} />
                     )}
 
                     {status.showStatusModal && status.paymentStatus !== 'idle' && status.message && (

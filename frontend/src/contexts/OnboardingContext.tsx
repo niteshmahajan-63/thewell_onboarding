@@ -16,6 +16,7 @@ interface OnboardingContextType {
   companyName: string | null
   amount: number | null
   email: string | null
+  zipCode: string | null
   calendlyBookingURL: string | null
   isLoading: boolean
   error: string | null

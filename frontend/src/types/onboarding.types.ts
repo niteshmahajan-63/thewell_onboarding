@@ -35,6 +35,8 @@ export interface OnboardingRecord {
     ID: string;
     Agreement_ID: string;
     dbId: number
+    /** Zoho Zip_Code, normalized by the backend (leading zeros restored). */
+    zipCode: string | null;
     Amount: number;
     Calendly_Booking_URL: {
         url: string;

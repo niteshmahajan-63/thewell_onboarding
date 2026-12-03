@@ -77,12 +77,13 @@ export class OnboardingService {
 			// Add or update client steps based on required fields
 			await this.createOrUpdateClientSteps(zohoRecord);
 
-			// Return the combined data (with database id included)
-			return { ...zohoRecord, dbId: savedClient.id };
+			// Return the combined data (with database id and the normalized zip code included).
+			// The frontend sends zipCode to Stripe as the card billing ZIP instead of asking for it.
+			return { ...zohoRecord, dbId: savedClient.id, zipCode: clientData.zipCode };
 		} catch (error) {
 			this.logger.error(`Failed to save/update record in database: ${error.message}`);
 			// Return the Zoho data even if database operation fails
-			return zohoRecord;
+			return { ...zohoRecord, zipCode: clientData.zipCode };
 		}
 	}
 

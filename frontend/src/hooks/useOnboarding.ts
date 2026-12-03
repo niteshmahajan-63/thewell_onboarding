@@ -12,6 +12,7 @@ export const useOnboarding = (recordId: string) => {
     const [companyName, setCompanyName] = useState<string | null>(null)
     const [amount, setAmount] = useState<number | null>(null)
     const [email, setEmail] = useState<string | null>(null)
+    const [zipCode, setZipCode] = useState<string | null>(null)
     const [calendlyBookingURL, setCalendlyBookingURL] = useState<string | null>(null)
     const [isLoading, setIsLoading] = useState(true)
     const [error, setError] = useState<string | null>(null)
@@ -32,6 +33,7 @@ export const useOnboarding = (recordId: string) => {
             const steps = response.data.steps
             const pandadoc_session_id = response.data.pandadoc_session_id
             setEmail(record.Customer_Email || null)
+            setZipCode(record.zipCode || null)
 
             setOnboardingConfig(record)
             setDeactivatedLink(record.Deactivated_Link)
@@ -97,6 +99,7 @@ export const useOnboarding = (recordId: string) => {
         companyName,
         amount,
         email,
+        zipCode,
         calendlyBookingURL,
         isLoading,
         error,

@@ -190,7 +190,7 @@ export class WebhookService {
                             formattedPaymentSource = await this.stripeService.getPaymentMethod(paymentIntent.payment_method);
                         }
 
-                        if (formattedPaymentSource === "Bank Transfer") {
+                        if (formattedPaymentSource === "Bank Transfer" || formattedPaymentSource === "ACH") {
                             this.paymentGateway.emitPaymentSucceededToRecord(recordExist.zohoRecordId,
                                 {
                                     paymentId: paymentIntent.id

@@ -13,6 +13,8 @@ export interface SurchargeQuote {
 	total: number;
 	surchargeRate: number | null;
 	yeeldTransactionId: string | null;
+	/** Stripe payment method type of the ConfirmationToken (`card`, `us_bank_account`, ...); null for baseQuote. */
+	paymentMethodType: string | null;
 }
 
 /**
@@ -36,7 +38,7 @@ export class SurchargeService {
 		const preview = token.payment_method_preview;
 
 		if (!this.isCreditCard(preview)) {
-			return { baseAmount, surcharge: 0, total: baseAmount, surchargeRate: null, yeeldTransactionId: null };
+			return { baseAmount, surcharge: 0, total: baseAmount, surchargeRate: null, yeeldTransactionId: null, paymentMethodType: preview?.type ?? null };
 		}
 
 		const location = this.customerLocation(record, preview);
@@ -64,6 +66,7 @@ export class SurchargeService {
 			total: baseAmount + result.surcharge,
 			surchargeRate: result.rate,
 			yeeldTransactionId: result.transactionId,
+			paymentMethodType: preview.type,
 		};
 	}
 
@@ -71,7 +74,7 @@ export class SurchargeService {
 	async baseQuote(recordId: string): Promise<SurchargeQuote> {
 		const record = await this.getRecord(recordId);
 		const baseAmount = this.toBaseAmount(record, recordId);
-		return { baseAmount, surcharge: 0, total: baseAmount, surchargeRate: null, yeeldTransactionId: null };
+		return { baseAmount, surcharge: 0, total: baseAmount, surchargeRate: null, yeeldTransactionId: null, paymentMethodType: null };
 	}
 
 	private async getRecord(recordId: string): Promise<any> {

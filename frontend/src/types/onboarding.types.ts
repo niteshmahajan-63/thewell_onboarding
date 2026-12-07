@@ -99,6 +99,12 @@ export interface CalculateSurchargeRequest {
 
 export type PaymentMethodChoice = 'card' | 'us_bank_account' | 'customer_balance';
 
+/** Whether a due invoice is kept for card, and for ACH/bank transfer (they share one). */
+export interface DueInvoices {
+    card: boolean;
+    bank: boolean;
+}
+
 export interface PrepareInvoiceRequest {
     recordId: string;
     method: PaymentMethodChoice;

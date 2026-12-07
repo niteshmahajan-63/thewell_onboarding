@@ -1,7 +1,7 @@
 import { Controller, Get, Query, Logger, Post, Body } from '@nestjs/common';
 import { OnboardingService, PreparedInvoice } from './onboarding.service';
 import { ApiResponse, createSuccessResponse } from '../common/utils';
-import { GetRecordByIdDto, CompleteStepDto, CheckPaymentStatusDto, SendSlackMessageDto, CalculateSurchargeDto, PayDto, PrepareInvoiceDto } from './dto';
+import { GetRecordByIdDto, CompleteStepDto, CheckPaymentStatusDto, SendSlackMessageDto, CalculateSurchargeDto, PayDto, PrepareInvoiceDto, DownloadDueInvoiceDto } from './dto';
 import { SurchargeService, SurchargeQuote } from './surcharge.service';
 
 @Controller('api/onboarding')
@@ -118,16 +118,29 @@ export class OnboardingController {
 		}
 	}
 
+	@Get('due-invoices')
+	async getDueInvoices(
+		@Query() query: GetRecordByIdDto
+	): Promise<ApiResponse<{ card: boolean; bank: boolean }>> {
+		try {
+			const result = await this.onboardingService.getDueInvoices(query.recordId);
+			return createSuccessResponse(result, 'Due invoices retrieved successfully');
+		} catch (error) {
+			this.logger.error(`Failed to get due invoices for record ${query.recordId}:`, error.message);
+			throw error;
+		}
+	}
+
 	@Get('download-due-invoice')
 	async downloadDueInvoice(
-		@Query() query: GetRecordByIdDto
+		@Query() query: DownloadDueInvoiceDto
 	): Promise<ApiResponse<string>> {
-		const { recordId } = query;
+		const { recordId, method } = query;
 
 		this.logger.log(`Downloading due invoice for record: ${recordId}`);
 
 		try {
-			const pandadocSessionId = await this.onboardingService.downloadDueInvoice(recordId);
+			const pandadocSessionId = await this.onboardingService.downloadDueInvoice(recordId, method);
 			return createSuccessResponse(pandadocSessionId, 'Due invoice downloaded successfully');
 		} catch (error) {
 			this.logger.error(`Failed to download due invoice for record ${recordId}:`, error.message);

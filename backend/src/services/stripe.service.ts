@@ -1,4 +1,4 @@
-import { Injectable } from "@nestjs/common";
+import { Injectable, Logger } from "@nestjs/common";
 import Stripe from 'stripe';
 
 /** metadata.source on invoices created by the surcharge flow; only these are reused as the due invoice. */
@@ -6,6 +6,7 @@ export const INVOICE_SOURCE_TAG = 'onboarding-surcharge';
 
 @Injectable()
 export class StripeService {
+    private readonly logger = new Logger(StripeService.name);
     private stripe: Stripe;
 
     constructor() {
@@ -146,6 +147,21 @@ export class StripeService {
             }
         } catch (error) {
             throw new Error(`Failed to void invoice: ${error.message}`);
+        }
+    }
+
+    /**
+     * Voids the per-method invoices (card, bank) that were not paid, once a payment goes through,
+     * so only the paid invoice is left. Never throws: the payment itself is not affected.
+     */
+    async voidUnusedInvoices(record: { cardInvoiceId?: string | null; bankInvoiceId?: string | null } | null, paidInvoiceId: string): Promise<void> {
+        const unused = [...new Set([record?.cardInvoiceId, record?.bankInvoiceId])].filter((id) => id && id !== paidInvoiceId);
+        for (const id of unused) {
+            try {
+                await this.voidUnpaidInvoice(id);
+            } catch (error) {
+                this.logger.error(`Could not void unused invoice ${id}: ${error.message}`);
+            }
         }
     }
 

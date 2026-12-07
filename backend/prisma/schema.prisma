@@ -63,6 +63,8 @@ model StripePayments {
   amount           Decimal?  @map("amount") @db.Decimal(10, 2)
   paymentSource    String?   @map("payment_source")
   invoiceId        String?   @map("invoice_id")
+  cardInvoiceId    String?   @map("card_invoice_id")
+  bankInvoiceId    String?   @map("bank_invoice_id")
   hostedInvoiceUrl String?   @map("hosted_invoice_url")
   errorMessage     String?   @map("error_message")
   yeeldTransactionId String?  @map("yeeld_transaction_id")

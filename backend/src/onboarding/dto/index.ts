@@ -73,6 +73,16 @@ export class PrepareInvoiceDto {
 	yeeldTransactionId?: string;
 }
 
+export class DownloadDueInvoiceDto {
+	@IsString()
+	@IsNotEmpty()
+	recordId: string;
+
+	@IsOptional()
+	@IsIn(PAYMENT_METHOD_CHOICES)
+	method?: PaymentMethodChoice;
+}
+
 export class CheckPaymentStatusDto {
 	@IsString()
 	@IsNotEmpty()

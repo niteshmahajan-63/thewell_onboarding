@@ -2,9 +2,9 @@ import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import { io, Socket } from 'socket.io-client';
 import { Button } from './ui/button'
 import { useOnboardingContext } from '../contexts/OnboardingContext'
-import { ApiRequestError, checkPaymentStatus, downloadInvoice, pay, prepareInvoice } from '../services/onboardingService'
+import { ApiRequestError, checkPaymentStatus, downloadInvoice, getDueInvoices, pay, prepareInvoice } from '../services/onboardingService'
 import PaymentStatusModal from './PaymentStatusModal'
-import type { PaymentMethodChoice, SurchargeQuote } from '../types/onboarding.types'
+import type { DueInvoices, PaymentMethodChoice, SurchargeQuote } from '../types/onboarding.types'
 import {
     Elements,
     useStripe,
@@ -38,6 +38,8 @@ interface CheckoutFormProps {
     yeeldTransactionIdRef: React.MutableRefObject<string | null>;
     onChangeMethod: () => void;
     onInvoicePrepared: () => void;
+    /** Reloads which invoices exist, after a failed prepare-invoice may have replaced one. */
+    onInvoicePrepareFailed: () => void;
 }
 
 interface Appearance extends StripeAppearance {
@@ -67,6 +69,9 @@ const paymentErrorMessage = (err: unknown): string => {
     }
     return err instanceof Error ? err.message : 'An unexpected payment error occurred.';
 };
+
+/** ACH and bank transfer share one invoice; card has its own. */
+const invoiceGroup = (method: PaymentMethodChoice): keyof DueInvoices => (method === 'card' ? 'card' : 'bank');
 
 const formatCents = (cents: number) =>
     (cents / 100).toLocaleString('en-US', { style: 'currency', currency: 'USD' });
@@ -286,7 +291,7 @@ const usePaymentStatus = (recordId: string, handleStepComplete: (completed: bool
 
 /** Steps 2-4: the Stripe form for the chosen method, then (card only, with or without a surcharge) the review. */
 const CheckoutForm: React.FC<CheckoutFormProps> = ({
-    recordId, email, zipCode, method, status, yeeldTransactionIdRef, onChangeMethod, onInvoicePrepared,
+    recordId, email, zipCode, method, status, yeeldTransactionIdRef, onChangeMethod, onInvoicePrepared, onInvoicePrepareFailed,
 }) => {
     // Zoho is the only source of the ZIP (it also drives the surcharge), so Stripe's own Country/ZIP
     // fields are hidden and the Zoho values are passed instead. Without a Zoho ZIP, Stripe asks as before.
@@ -405,6 +410,9 @@ const CheckoutForm: React.FC<CheckoutFormProps> = ({
                 method: 'card',
                 confirmationTokenId: confirmationToken.id,
                 yeeldTransactionId: yeeldTransactionIdRef.current ?? undefined,
+            }).catch((err) => {
+                onInvoicePrepareFailed();
+                throw err;
             });
             onInvoicePrepared();
             if (prepared.quote.yeeldTransactionId) {
@@ -563,9 +571,10 @@ const StripeCheckout: React.FC<StripeCheckoutProps> = ({ handleStepComplete }) =
     const [method, setMethod] = useState<PaymentMethodChoice | null>(null);
     const [selectedMethod, setSelectedMethod] = useState<PaymentMethodChoice>('card');
     const [isPreparing, setIsPreparing] = useState(false);
-    // The method the current due invoice was prepared for in this visit. The invoice is only offered
-    // for the method on screen, so an earlier ACH invoice is not downloaded on the card step.
-    const [invoiceReadyFor, setInvoiceReadyFor] = useState<PaymentMethodChoice | null>(null);
+    // Which methods have a due invoice kept for them (card, or ACH/bank transfer). Loaded from the backend,
+    // so the card invoice is offered again after switching method or reloading. Only the invoice for the
+    // method on screen is offered, so an ACH invoice is not downloaded on the card step.
+    const [dueInvoices, setDueInvoices] = useState<DueInvoices>({ card: false, bank: false });
     const yeeldTransactionIdRef = useRef<string | null>(null);
     const status = usePaymentStatus(recordId, handleStepComplete);
 
@@ -578,6 +587,23 @@ const StripeCheckout: React.FC<StripeCheckoutProps> = ({ handleStepComplete }) =
         appearance,
     }), [amountInCents, hasValidAmount, method]);
 
+    const refreshDueInvoices = useCallback(async () => {
+        try {
+            setDueInvoices(await getDueInvoices(recordId));
+        } catch (err) {
+            console.error('Load due invoices error:', err);
+        }
+    }, [recordId]);
+
+    useEffect(() => {
+        if (recordId) {
+            refreshDueInvoices();
+        }
+    }, [recordId, refreshDueInvoices]);
+
+    const markInvoiceReady = (choice: PaymentMethodChoice) =>
+        setDueInvoices((prev) => ({ ...prev, [invoiceGroup(choice)]: true }));
+
     const handleContinue = async () => {
         if (selectedMethod !== 'card') {
             // ACH and bank transfer have no surcharge, so the due invoice can be prepared right away.
@@ -585,9 +611,10 @@ const StripeCheckout: React.FC<StripeCheckoutProps> = ({ handleStepComplete }) =
             status.clearStatus();
             try {
                 await prepareInvoice({ recordId, method: selectedMethod });
-                setInvoiceReadyFor(selectedMethod);
+                markInvoiceReady(selectedMethod);
             } catch (err) {
                 console.error('Prepare invoice error:', err);
+                refreshDueInvoices();
                 status.showFailure(paymentErrorMessage(err));
                 return;
             } finally {
@@ -598,12 +625,12 @@ const StripeCheckout: React.FC<StripeCheckoutProps> = ({ handleStepComplete }) =
     };
 
     // Download Invoice is shown only once a due invoice exists for the method on screen.
-    const isInvoiceReady = method !== null && invoiceReadyFor === method;
+    const isInvoiceReady = method !== null && dueInvoices[invoiceGroup(method)];
 
     const handleDownloadInvoice = async () => {
-        if (!isInvoiceReady) return;
+        if (!isInvoiceReady || method === null) return;
         try {
-            const data = await downloadInvoice(recordId);
+            const data = await downloadInvoice(recordId, method);
             if (data?.data) {
                 window.open(data.data, '_blank');
             } else {
@@ -714,7 +741,8 @@ const StripeCheckout: React.FC<StripeCheckoutProps> = ({ handleStepComplete }) =
                                         status={status}
                                         yeeldTransactionIdRef={yeeldTransactionIdRef}
                                         onChangeMethod={() => setMethod(null)}
-                                        onInvoicePrepared={() => setInvoiceReadyFor('card')}
+                                        onInvoicePrepared={() => markInvoiceReady('card')}
+                                        onInvoicePrepareFailed={refreshDueInvoices}
                                     />
                                 </Elements>
                             )}

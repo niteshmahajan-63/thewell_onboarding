@@ -196,7 +196,7 @@ export class OnboardingService {
 		let paymentIntentId = reusable?.id;
 
 		if (!paymentIntentId) {
-			const paymentIntent = await this.stripeService.createAttachedPaymentIntent(invoice, recordId, quote.yeeldTransactionId);
+			const paymentIntent = await this.stripeService.createPaymentIntent(invoice, recordId, quote.yeeldTransactionId, quote.surcharge);
 			paymentIntentId = paymentIntent.id;
 
 			// Stored before confirming so the webhook can find the row by client_secret.
@@ -211,8 +211,13 @@ export class OnboardingService {
 		}
 
 		try {
-			const confirmed = await this.stripeService.confirmPaymentIntent(paymentIntentId, confirmationTokenId, returnUrl);
+			const confirmed = await this.stripeService.confirmPaymentIntent(paymentIntentId, confirmationTokenId, returnUrl, quote.surcharge > 0);
 			this.logger.log(`Payment ${confirmed.id} for record ${recordId}: ${confirmed.status}`);
+			if (confirmed.status === 'succeeded') {
+				// Our PaymentIntent is attached only once it has succeeded (Stripe's surcharge field is not available
+				// on invoice payments). The webhook attaches it too, for payments that succeed later (ACH, 3DS).
+				await this.stripeService.attachPaidPaymentIntent(invoice.id, confirmed.id);
+			}
 			// Persist right away so a reload or a second /pay sees the real state even before the webhook arrives.
 			await this.onboardingRepository.storeStripePayment({ zohoRecordId: recordId, paymentStatus: confirmed.status, errorMessage: null });
 			if (['succeeded', 'processing'].includes(confirmed.status)) {
@@ -315,7 +320,7 @@ export class OnboardingService {
 			}
 		}
 
-		// Only PaymentIntents we created (and attached) can be reused or cancelled. An invoice-owned
+		// Only PaymentIntents we created (metadata.invoiceId) can be reused or cancelled. An invoice-owned
 		// PaymentIntent from the old flow cannot be cancelled directly; voiding its invoice cancels it.
 		const ourPaymentIntent = paymentIntent?.metadata?.invoiceId
 			&& OnboardingService.REUSABLE_PAYMENT_INTENT_STATUSES.includes(paymentIntent.status)
@@ -323,7 +328,7 @@ export class OnboardingService {
 			: null;
 		const reusable = invoice && ourPaymentIntent?.metadata.invoiceId === invoice.id ? ourPaymentIntent : null;
 		if (ourPaymentIntent && !reusable) {
-			// A new PaymentIntent is attached to the active invoice at pay time; the unused one is cancelled
+			// A new PaymentIntent is created for the active invoice at pay time; the unused one is cancelled
 			// even when its invoice is kept for the other method.
 			await this.stripeService.cancelPaymentIntent(ourPaymentIntent.id);
 		}
@@ -488,10 +493,16 @@ export class OnboardingService {
 
 		try {
 			const stripePaymentRecord = await this.onboardingRepository.getStripePaymentRecord(recordId);
-			if (!stripePaymentRecord) {
-				throw new Error(`No Stripe payment record found for record ID ${recordId}`);
+			if (!stripePaymentRecord?.invoiceId) {
+				throw new NotFoundException('No receipt is available yet.');
 			}
-			return stripePaymentRecord.hostedInvoiceUrl;
+			// The hosted invoice page also takes payments, so its link is handed out only once the invoice
+			// is paid; customers pay through our own payment page only.
+			const invoice = await this.stripeService.getInvoice(stripePaymentRecord.invoiceId);
+			if (invoice.status !== 'paid') {
+				throw new NotFoundException('Your receipt will be available once the payment has completed.');
+			}
+			return invoice.hosted_invoice_url;
 		} catch (error) {
 			this.logger.error(`Failed to download invoice for record ${recordId}: ${error.message}`);
 			throw error;

@@ -184,6 +184,8 @@ export class WebhookService {
                     recordExist = await this.webhookRepository.findStripePayment(paymentIntent.client_secret);
                     if (recordExist) {
                         invoice = '';
+                        // Our PaymentIntent is attached to its invoice only after it succeeds, which marks the invoice paid.
+                        await this.attachPaidPaymentIntent(paymentIntent, recordExist);
                         invoice = await this.getRecordInvoice(recordExist);
 
                         if (typeof paymentIntent.payment_method === 'string') {
@@ -366,11 +368,29 @@ export class WebhookService {
     }
 
     /**
-     * The invoice for a payment row. Our PaymentIntents are attached to the invoice rather than
-     * created by it, so the PaymentIntent has no `invoice` field; the invoice id is stored on the row.
+     * The invoice for a payment row. Our PaymentIntents are attached to the invoice after they succeed rather
+     * than created by it, so the PaymentIntent has no `invoice` field; the invoice id is stored on the row.
      */
     private async getRecordInvoice(record: { invoiceId?: string | null }): Promise<Stripe.Invoice | null> {
         return record?.invoiceId ? this.stripeService.getInvoice(record.invoiceId) : null;
+    }
+
+    /**
+     * Attaches a succeeded PaymentIntent of ours to the invoice it was created for (metadata.invoiceId).
+     * pay already does this for payments that succeed at once; this covers ACH, 3DS and retries.
+     * A failure is reported to Slack but never fails the webhook: the payment itself has succeeded.
+     */
+    private async attachPaidPaymentIntent(paymentIntent: Stripe.PaymentIntent, record: { zohoRecordId: string }): Promise<void> {
+        const invoiceId = paymentIntent.metadata?.invoiceId;
+        if (!invoiceId) {
+            return;
+        }
+        try {
+            await this.stripeService.attachPaidPaymentIntent(invoiceId, paymentIntent.id);
+        } catch (error) {
+            this.logger.error(`Attaching payment ${paymentIntent.id} to invoice ${invoiceId} failed: ${error.message}`);
+            await this.slackService.sendMessage(`Payment ${paymentIntent.id} for record ${record.zohoRecordId} succeeded but could not be attached to invoice ${invoiceId}: ${error.message}`);
+        }
     }
 
     /**

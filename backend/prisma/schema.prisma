@@ -37,6 +37,7 @@ model Client {
   customPandadocURL          String?  @map("custom_pandadoc_url")
   microdepositUrl            Json?    @map("microdeposit_url")
   zipCode                    String?  @map("zip_code")
+  bypassCcSurcharge          String?  @map("bypass_cc_surcharge")
 
   @@map("clients")
 }

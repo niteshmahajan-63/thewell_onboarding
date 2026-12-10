@@ -6,7 +6,7 @@ import { PandaDocService } from '../services/panda-doc.service';
 import { ZohoService } from '../services/zoho.service';
 import { SlackService, ErrorInfo } from 'src/common/slack.service';
 import { SendSlackMessageDto, PayDto, PrepareInvoiceDto, PaymentMethodChoice } from './dto';
-import { SurchargeService, SurchargeQuote } from './surcharge.service';
+import { SurchargeService, SurchargeQuote, isSurchargeBypassed } from './surcharge.service';
 
 export interface PreparedInvoice {
 	quote: SurchargeQuote;
@@ -69,6 +69,7 @@ export class OnboardingService {
 			customPandadocURL: zohoRecord.Custom_Pandadoc_URL.value || null,
 			microdepositUrl: zohoRecord.Microdeposit_URL || {},
 			zipCode: OnboardingService.normalizeZipCode(zohoRecord.Zip_Code),
+			bypassCcSurcharge: zohoRecord.Bypass_CC_Surcharge || null,
 		};
 
 		try {
@@ -346,6 +347,7 @@ export class OnboardingService {
 			customerId = record.stripeCustomerId;
 			invoice = await this.stripeService.createSurchargedInvoice(
 				recordId, customerId, quote.baseAmount, quote.surcharge, quote.surchargeRate, quote.yeeldTransactionId,
+				!isSurchargeBypassed(record),
 			);
 			this.logger.log(`Created due invoice ${invoice.id} for record ${recordId} (total ${quote.total})`);
 		}

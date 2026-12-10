@@ -17,6 +17,11 @@ export interface SurchargeQuote {
 	paymentMethodType: string | null;
 }
 
+/** Zoho `Bypass_CC_Surcharge` (saved on the client as bypassCcSurcharge): "Yes" means this client is never surcharged. */
+export function isSurchargeBypassed(record: { bypassCcSurcharge?: string | null } | null | undefined): boolean {
+	return String(record?.bypassCcSurcharge ?? '').trim().toLowerCase() === 'yes';
+}
+
 /**
  * Works out the credit card surcharge for a record's payment from a Stripe ConfirmationToken.
  * Only credit cards are surcharged; every other payment method gets 0 without calling Yeeld.
@@ -37,7 +42,10 @@ export class SurchargeService {
 		const token = await this.stripeService.retrieveConfirmationToken(confirmationTokenId);
 		const preview = token.payment_method_preview;
 
-		if (!this.isCreditCard(preview)) {
+		if (!this.isCreditCard(preview) || isSurchargeBypassed(record)) {
+			if (isSurchargeBypassed(record) && this.isCreditCard(preview)) {
+				this.logger.log(`Surcharge bypassed for record ${recordId} (Zoho Bypass_CC_Surcharge = Yes)`);
+			}
 			return { baseAmount, surcharge: 0, total: baseAmount, surchargeRate: null, yeeldTransactionId: null, paymentMethodType: preview?.type ?? null };
 		}
 

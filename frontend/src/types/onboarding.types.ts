@@ -37,6 +37,8 @@ export interface OnboardingRecord {
     dbId: number
     /** Zoho Zip_Code, normalized by the backend (leading zeros restored). */
     zipCode: string | null;
+    /** Zoho "Yes" / "No": "Yes" turns the credit card surcharge off for this client. */
+    Bypass_CC_Surcharge?: string | null;
     Amount: number;
     Calendly_Booking_URL: {
         url: string;

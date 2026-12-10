@@ -13,6 +13,7 @@ export const useOnboarding = (recordId: string) => {
     const [amount, setAmount] = useState<number | null>(null)
     const [email, setEmail] = useState<string | null>(null)
     const [zipCode, setZipCode] = useState<string | null>(null)
+    const [bypassCcSurcharge, setBypassCcSurcharge] = useState(false)
     const [calendlyBookingURL, setCalendlyBookingURL] = useState<string | null>(null)
     const [isLoading, setIsLoading] = useState(true)
     const [error, setError] = useState<string | null>(null)
@@ -34,6 +35,7 @@ export const useOnboarding = (recordId: string) => {
             const pandadoc_session_id = response.data.pandadoc_session_id
             setEmail(record.Customer_Email || null)
             setZipCode(record.zipCode || null)
+            setBypassCcSurcharge(String(record.Bypass_CC_Surcharge ?? '').trim().toLowerCase() === 'yes')
 
             setOnboardingConfig(record)
             setDeactivatedLink(record.Deactivated_Link)
@@ -100,6 +102,7 @@ export const useOnboarding = (recordId: string) => {
         amount,
         email,
         zipCode,
+        bypassCcSurcharge,
         calendlyBookingURL,
         isLoading,
         error,

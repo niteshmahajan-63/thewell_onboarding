@@ -9,10 +9,13 @@ export const INVOICE_SOURCE_TAG = 'onboarding-surcharge';
  * Setting a footer replaces the Dashboard's default footer, so its Terms of Service line is repeated here,
  * followed by the credit card surcharge disclosure shown on the payment page (StripeCheckout.tsx).
  */
+const INVOICE_TERMS_LINE = 'Payment of invoice indicates agreement to our Terms of Service: https://thewell.solutions/terms-of-service/';
 export const INVOICE_FOOTER = [
-    'Payment of invoice indicates agreement to our Terms of Service: https://thewell.solutions/terms-of-service/',
+    INVOICE_TERMS_LINE,
     'Credit cards only: a surcharge of up to 3% may apply and does not exceed our cost of card acceptance. No surcharge for debit cards, ACH or bank transfer.',
 ].join('\n\n');
+/** Footer for clients whose surcharge is bypassed in Zoho (Bypass_CC_Surcharge = Yes): no surcharge disclosure. */
+export const INVOICE_FOOTER_NO_SURCHARGE = INVOICE_TERMS_LINE;
 
 @Injectable()
 export class StripeService {
@@ -70,6 +73,7 @@ export class StripeService {
         surcharge: number,
         surchargeRate: number | null,
         yeeldTransactionId: string | null,
+        surchargeDisclosure = true,
     ): Promise<Stripe.Invoice> {
         try {
             const invoice = await this.stripe.invoices.create({
@@ -77,7 +81,7 @@ export class StripeService {
                 collection_method: 'send_invoice',
                 days_until_due: 0,
                 auto_advance: false,
-                footer: INVOICE_FOOTER,
+                footer: surchargeDisclosure ? INVOICE_FOOTER : INVOICE_FOOTER_NO_SURCHARGE,
                 metadata: {
                     recordId: recordId,
                     source: INVOICE_SOURCE_TAG,

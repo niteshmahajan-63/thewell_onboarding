@@ -16,6 +16,9 @@ interface OnboardingContextType {
   companyName: string | null
   amount: number | null
   email: string | null
+  zipCode: string | null
+  /** Zoho Bypass_CC_Surcharge = Yes: no credit card surcharge for this client. */
+  bypassCcSurcharge: boolean
   calendlyBookingURL: string | null
   isLoading: boolean
   error: string | null

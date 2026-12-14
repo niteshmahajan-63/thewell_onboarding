@@ -19,22 +19,16 @@ export interface OnboardingRecordResponse {
     };
 }
 
+/** The trimmed record returned by get-record (backend OnboardingService.PUBLIC_RECORD_FIELDS). */
 export interface OnboardingRecord {
     Stripe_Required: string;
-    Deal_ID: string;
     PandaDoc_ID: string;
-    Payment_Link: string;
-    Contact_Name: string;
-    Intake_Meeting_Required: string;
-    Agreement_Name: string;
     Agreement_Required: string;
-    Contact_ID: string;
-    Deal_Name: string;
-    Company_ID: string;
     Company_Name: string;
-    ID: string;
-    Agreement_ID: string;
-    dbId: number
+    /** Zoho Zip_Code, normalized by the backend (leading zeros restored). */
+    zipCode: string | null;
+    /** Set by the backend: true when this client gets no credit card surcharge (Zoho Bypass_CC_Surcharge = Yes, or an old link). */
+    surchargeBypassed?: boolean;
     Amount: number;
     Calendly_Booking_URL: {
         url: string;
@@ -80,16 +74,60 @@ export interface CompleteStepResponse {
     };
 }
 
-export interface PaymentIntentRequest {
-    recordId: string;
+/** All amounts are integer cents. */
+export interface SurchargeQuote {
+    baseAmount: number;
+    surcharge: number;
+    total: number;
+    surchargeRate: number | null;
+    yeeldTransactionId: string | null;
 }
 
-export interface PaymentIntentResponse {
+export interface CalculateSurchargeRequest {
+    recordId: string;
+    confirmationTokenId: string;
+    yeeldTransactionId?: string;
+}
+
+export type PaymentMethodChoice = 'card' | 'us_bank_account' | 'customer_balance';
+
+/** Whether a due invoice is kept for card, and for ACH/bank transfer (they share one). */
+export interface DueInvoices {
+    card: boolean;
+    bank: boolean;
+}
+
+export interface PrepareInvoiceRequest {
+    recordId: string;
+    method: PaymentMethodChoice;
+    confirmationTokenId?: string;
+    yeeldTransactionId?: string;
+}
+
+export interface PreparedInvoice {
+    quote: SurchargeQuote;
+    invoiceId: string;
+}
+
+export interface PayRequest {
+    recordId: string;
+    confirmationTokenId: string;
+    yeeldTransactionId?: string;
+    expectedSurcharge: number;
+    returnUrl: string;
+}
+
+export interface PayResult {
+    clientSecret: string;
+    status: string;
+}
+
+export interface ApiEnvelope<T> {
     success: boolean;
     message: string;
     timestamp: string;
     statusCode: number;
-    data: string;
+    data: T;
 }
 
 export interface DownloadInvoiceResponse {

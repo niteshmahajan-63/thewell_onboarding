@@ -1,13 +1,17 @@
 import { Controller, Get, Query, Logger, Post, Body } from '@nestjs/common';
-import { OnboardingService } from './onboarding.service';
+import { OnboardingService, PreparedInvoice } from './onboarding.service';
 import { ApiResponse, createSuccessResponse } from '../common/utils';
-import { GetRecordByIdDto, CompleteStepDto, CreatePaymentIntentDto, CheckPaymentStatusDto, SendSlackMessageDto } from './dto';
+import { GetRecordByIdDto, CompleteStepDto, CheckPaymentStatusDto, SendSlackMessageDto, CalculateSurchargeDto, PayDto, PrepareInvoiceDto, DownloadDueInvoiceDto } from './dto';
+import { SurchargeService, SurchargeQuote } from './surcharge.service';
 
 @Controller('api/onboarding')
 export class OnboardingController {
 	private readonly logger = new Logger(OnboardingController.name);
 
-	constructor(private readonly onboardingService: OnboardingService) { }
+	constructor(
+		private readonly onboardingService: OnboardingService,
+		private readonly surchargeService: SurchargeService,
+	) { }
 
 	@Get('get-record')
 	async getRecordWithSteps(
@@ -24,18 +28,6 @@ export class OnboardingController {
 			);
 		} catch (error) {
 			this.logger.error(`Failed to fetch record with steps for ${recordId}:`, error.message);
-			throw error;
-		}
-	}
-
-	@Get('records')
-	async getRecords(): Promise<ApiResponse<Record<string, any>>> {
-		try {
-			const data = await this.onboardingService.getRecords();
-
-			return createSuccessResponse(data, 'Records retrieved successfully');
-		} catch (error) {
-			this.logger.error(`Failed to fetch records:`, error.message);
 			throw error;
 		}
 	}
@@ -58,15 +50,41 @@ export class OnboardingController {
 		}
 	}
 
-	@Post('create-payment-intent')
-	async createPaymentIntent(
-		@Body() paymentIntentDto: CreatePaymentIntentDto,
-	): Promise<ApiResponse<string>> {
+	@Post('pay')
+	async pay(
+		@Body() dto: PayDto,
+	): Promise<ApiResponse<{ clientSecret: string; status: string }>> {
 		try {
-			const paymentIntent = await this.onboardingService.createPaymentIntent(paymentIntentDto.recordId);
-			return createSuccessResponse(paymentIntent, 'Payment intent created successfully');
+			const result = await this.onboardingService.pay(dto);
+			return createSuccessResponse(result, 'Payment submitted successfully');
 		} catch (error) {
-			this.logger.error(`Failed to create payment intent for record ${paymentIntentDto.recordId}:`, error.message);
+			this.logger.error(`Failed to pay for record ${dto.recordId}:`, error.message);
+			throw error;
+		}
+	}
+
+	@Post('prepare-invoice')
+	async prepareInvoice(
+		@Body() dto: PrepareInvoiceDto,
+	): Promise<ApiResponse<PreparedInvoice>> {
+		try {
+			const result = await this.onboardingService.prepareInvoice(dto);
+			return createSuccessResponse(result, 'Invoice prepared successfully');
+		} catch (error) {
+			this.logger.error(`Failed to prepare invoice for record ${dto.recordId}:`, error.message);
+			throw error;
+		}
+	}
+
+	@Post('calculate-surcharge')
+	async calculateSurcharge(
+		@Body() dto: CalculateSurchargeDto,
+	): Promise<ApiResponse<SurchargeQuote>> {
+		try {
+			const quote = await this.surchargeService.quote(dto.recordId, dto.confirmationTokenId, dto.yeeldTransactionId);
+			return createSuccessResponse(quote, 'Surcharge calculated successfully');
+		} catch (error) {
+			this.logger.error(`Failed to calculate surcharge for record ${dto.recordId}:`, error.message);
 			throw error;
 		}
 	}
@@ -88,16 +106,29 @@ export class OnboardingController {
 		}
 	}
 
+	@Get('due-invoices')
+	async getDueInvoices(
+		@Query() query: GetRecordByIdDto
+	): Promise<ApiResponse<{ card: boolean; bank: boolean }>> {
+		try {
+			const result = await this.onboardingService.getDueInvoices(query.recordId);
+			return createSuccessResponse(result, 'Due invoices retrieved successfully');
+		} catch (error) {
+			this.logger.error(`Failed to get due invoices for record ${query.recordId}:`, error.message);
+			throw error;
+		}
+	}
+
 	@Get('download-due-invoice')
 	async downloadDueInvoice(
-		@Query() query: GetRecordByIdDto
+		@Query() query: DownloadDueInvoiceDto
 	): Promise<ApiResponse<string>> {
-		const { recordId } = query;
+		const { recordId, method } = query;
 
 		this.logger.log(`Downloading due invoice for record: ${recordId}`);
 
 		try {
-			const pandadocSessionId = await this.onboardingService.downloadDueInvoice(recordId);
+			const pandadocSessionId = await this.onboardingService.downloadDueInvoice(recordId, method);
 			return createSuccessResponse(pandadocSessionId, 'Due invoice downloaded successfully');
 		} catch (error) {
 			this.logger.error(`Failed to download due invoice for record ${recordId}:`, error.message);

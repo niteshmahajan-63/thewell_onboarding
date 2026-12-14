@@ -8,6 +8,8 @@ import Stripe from 'stripe';
 import { StripeService } from '../services/stripe.service';
 import { ZohoUpdateService } from 'src/services/zoho-update.service';
 import { OnboardingRepository } from 'src/onboarding/onboarding.repository';
+import { YeeldService } from '../services/yeeld.service';
+import { SlackService } from '../common/slack.service';
 
 @Injectable()
 export class WebhookService {
@@ -23,6 +25,8 @@ export class WebhookService {
         private stripeService: StripeService,
         private paymentGateway: PaymentGateway,
         private readonly zohoUpdateService: ZohoUpdateService,
+        private readonly yeeldService: YeeldService,
+        private readonly slackService: SlackService,
     ) {
         // Initialize Calendly webhook secret
         this.calendlyWebhookSecret = this.configService.get<string>('CALENDLY_WEBHOOK_SIGNING_KEY');
@@ -180,15 +184,15 @@ export class WebhookService {
                     recordExist = await this.webhookRepository.findStripePayment(paymentIntent.client_secret);
                     if (recordExist) {
                         invoice = '';
-                        if ('invoice' in paymentIntent && paymentIntent.invoice) {
-                            invoice = await this.stripeService.getInvoice((paymentIntent as any).invoice);
-                        }
+                        // Our PaymentIntent is attached to its invoice only after it succeeds, which marks the invoice paid.
+                        await this.attachPaidPaymentIntent(paymentIntent, recordExist);
+                        invoice = await this.getRecordInvoice(recordExist);
 
                         if (typeof paymentIntent.payment_method === 'string') {
                             formattedPaymentSource = await this.stripeService.getPaymentMethod(paymentIntent.payment_method);
                         }
 
-                        if (formattedPaymentSource === "Bank Transfer") {
+                        if (formattedPaymentSource === "Bank Transfer" || formattedPaymentSource === "ACH") {
                             this.paymentGateway.emitPaymentSucceededToRecord(recordExist.zohoRecordId,
                                 {
                                     paymentId: paymentIntent.id
@@ -213,6 +217,14 @@ export class WebhookService {
                             updatedAt: new Date()
                         });
 
+                        // Before the Zoho update: Yeeld requires the capture, and a Zoho failure must not skip it.
+                        await this.captureYeeldSurcharge(recordExist.yeeldTransactionId, paymentIntent.amount_received);
+
+                        // Only the paid invoice is left; the one kept for the other method is voided.
+                        if (invoice) {
+                            await this.stripeService.voidUnusedInvoices(recordExist, invoice.id);
+                        }
+
                         await this.zohoUpdateService.updateStripePayment(recordExist.zohoRecordId);
 
                         return {
@@ -229,9 +241,7 @@ export class WebhookService {
                         invoice = '';
 
                         if (paymentIntent.next_action?.verify_with_microdeposits?.hosted_verification_url !== undefined) {
-                            if ('invoice' in paymentIntent && paymentIntent.invoice) {
-                                invoice = await this.stripeService.getInvoice((paymentIntent as any).invoice);
-                            }
+                            invoice = await this.getRecordInvoice(recordExist);
 
                             if (typeof paymentIntent.payment_method === 'string') {
                                 formattedPaymentSource = await this.stripeService.getPaymentMethod(paymentIntent.payment_method);
@@ -278,9 +288,7 @@ export class WebhookService {
                         formattedPaymentSource = this.formatPaymentSource(actualPaymentMethod);
 
                         invoice = '';
-                        if ('invoice' in paymentIntent && paymentIntent.invoice) {
-                            invoice = await this.stripeService.getInvoice((paymentIntent as any).invoice);
-                        }
+                        invoice = await this.getRecordInvoice(recordExist);
 
                         const stripePayment = await this.webhookRepository.findStripePayment(paymentIntent.client_secret);
                         if (stripePayment && stripePayment.zohoRecordId) {
@@ -317,9 +325,7 @@ export class WebhookService {
                     recordExist = await this.webhookRepository.findStripePayment(paymentIntent.client_secret);
                     if (recordExist) {
                         invoice = '';
-                        if ('invoice' in paymentIntent && paymentIntent.invoice) {
-                            invoice = await this.stripeService.getInvoice((paymentIntent as any).invoice);
-                        }
+                        invoice = await this.getRecordInvoice(recordExist);
 
                         if (typeof paymentIntent.payment_method === 'string') {
                             formattedPaymentSource = await this.stripeService.getPaymentMethod(paymentIntent.payment_method);
@@ -358,6 +364,49 @@ export class WebhookService {
                 message: `Failed to process Stripe payment intent: ${error.message}`,
                 success: false
             };
+        }
+    }
+
+    /**
+     * The invoice for a payment row. Our PaymentIntents are attached to the invoice after they succeed rather
+     * than created by it, so the PaymentIntent has no `invoice` field; the invoice id is stored on the row.
+     */
+    private async getRecordInvoice(record: { invoiceId?: string | null }): Promise<Stripe.Invoice | null> {
+        return record?.invoiceId ? this.stripeService.getInvoice(record.invoiceId) : null;
+    }
+
+    /**
+     * Attaches a succeeded PaymentIntent of ours to the invoice it was created for (metadata.invoiceId).
+     * pay already does this for payments that succeed at once; this covers ACH, 3DS and retries.
+     * A failure is reported to Slack but never fails the webhook: the payment itself has succeeded.
+     */
+    private async attachPaidPaymentIntent(paymentIntent: Stripe.PaymentIntent, record: { zohoRecordId: string }): Promise<void> {
+        const invoiceId = paymentIntent.metadata?.invoiceId;
+        if (!invoiceId) {
+            return;
+        }
+        try {
+            await this.stripeService.attachPaidPaymentIntent(invoiceId, paymentIntent.id);
+        } catch (error) {
+            this.logger.error(`Attaching payment ${paymentIntent.id} to invoice ${invoiceId} failed: ${error.message}`);
+            await this.slackService.sendMessage(`Payment ${paymentIntent.id} for record ${record.zohoRecordId} succeeded but could not be attached to invoice ${invoiceId}: ${error.message}`);
+        }
+    }
+
+    /**
+     * Tells Yeeld the surcharged payment was captured. A failure is reported to Slack but never
+     * fails the webhook, since the customer's payment itself has succeeded.
+     */
+    private async captureYeeldSurcharge(yeeldTransactionId: string | null, amountReceived: number): Promise<void> {
+        if (!yeeldTransactionId) {
+            return;
+        }
+        try {
+            await this.yeeldService.capture(yeeldTransactionId, amountReceived);
+            this.logger.log(`Yeeld surcharge captured for ${yeeldTransactionId}`);
+        } catch (error) {
+            this.logger.error(`Yeeld capture failed for ${yeeldTransactionId}: ${error.message}`);
+            await this.slackService.sendMessage(`Yeeld surcharge capture failed for transaction ${yeeldTransactionId} (amount ${amountReceived}): ${error.message}`);
         }
     }
 

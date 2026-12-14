@@ -1,10 +1,20 @@
-import { Injectable, Logger } from '@nestjs/common';
-import { StripeService } from '../services/stripe.service';
+import { Injectable, Logger, BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
+import Stripe from 'stripe';
+import { StripeService, INVOICE_SOURCE_TAG } from '../services/stripe.service';
 import { OnboardingRepository } from './onboarding.repository';
 import { PandaDocService } from '../services/panda-doc.service';
 import { ZohoService } from '../services/zoho.service';
 import { SlackService, ErrorInfo } from 'src/common/slack.service';
-import { SendSlackMessageDto } from './dto';
+import { SendSlackMessageDto, PayDto, PrepareInvoiceDto, PaymentMethodChoice } from './dto';
+import { SurchargeService, SurchargeQuote, isSurchargeBypassed } from './surcharge.service';
+
+export interface PreparedInvoice {
+	quote: SurchargeQuote;
+	invoiceId: string;
+}
+
+/** Which per-method invoice a payment uses: card, or bank (ACH and bank transfer share one). */
+type InvoiceSlot = 'card' | 'bank';
 import { ZohoUpdateService } from 'src/services/zoho-update.service';
 
 @Injectable()
@@ -18,6 +28,7 @@ export class OnboardingService {
 		private readonly pandaDocService: PandaDocService,
 		private readonly slackService: SlackService,
 		private readonly zohoUpdateService: ZohoUpdateService,
+		private readonly surchargeService: SurchargeService,
 	) { }
 
 	/*
@@ -57,7 +68,12 @@ export class OnboardingService {
 			deactivatedLink: zohoRecord.Deactivated_Link || null,
 			customPandadocURL: zohoRecord.Custom_Pandadoc_URL.value || null,
 			microdepositUrl: zohoRecord.Microdeposit_URL || {},
+			zipCode: OnboardingService.normalizeZipCode(zohoRecord.Zip_Code),
+			bypassCcSurcharge: zohoRecord.Bypass_CC_Surcharge || null,
+			zohoAddedTime: zohoRecord.Added_Time || null,
 		};
+		// Computed from the fresh Zoho values so the frontend gets it even if the upsert fails.
+		const surchargeBypassed = isSurchargeBypassed(clientData);
 
 		try {
 			// Upsert the record in the database using the repository
@@ -68,12 +84,13 @@ export class OnboardingService {
 			// Add or update client steps based on required fields
 			await this.createOrUpdateClientSteps(zohoRecord);
 
-			// Return the combined data (with database id included)
-			return { ...zohoRecord, dbId: savedClient.id };
+			// Return the combined data (with database id and the normalized zip code included).
+			// The frontend sends zipCode to Stripe as the card billing ZIP instead of asking for it.
+			return { ...zohoRecord, dbId: savedClient.id, zipCode: clientData.zipCode, surchargeBypassed };
 		} catch (error) {
 			this.logger.error(`Failed to save/update record in database: ${error.message}`);
 			// Return the Zoho data even if database operation fails
-			return zohoRecord;
+			return { ...zohoRecord, zipCode: clientData.zipCode, surchargeBypassed };
 		}
 	}
 
@@ -124,52 +141,229 @@ export class OnboardingService {
 	}
 
 	/**
-	 * Fetches all records from the database
-	 * @returns {Promise<Record<string, any>>} - The records data
-	 * @throws {Error} - If there is an error during the fetch operation
+	 * Creates (or keeps) the due invoice once the customer has chosen a payment method.
+	 * Card needs a ConfirmationToken so the credit card surcharge can be quoted; ACH and
+	 * bank transfer are never surcharged and use the base amount.
 	 */
-	async getRecords(): Promise<Record<string, any>> {
-		return this.zohoService.getRecords();
+	async prepareInvoice(dto: PrepareInvoiceDto): Promise<PreparedInvoice> {
+		return this.withRecordLock(dto.recordId, () => this.prepareInvoiceLocked(dto));
+	}
+
+	private async prepareInvoiceLocked(dto: PrepareInvoiceDto): Promise<PreparedInvoice> {
+		const { recordId, method, confirmationTokenId } = dto;
+		if (method === 'card' && !confirmationTokenId) {
+			throw new BadRequestException('Card details are required to prepare the invoice.');
+		}
+
+		const existing = await this.onboardingRepository.getStripePaymentRecord(recordId);
+		OnboardingService.assertNotPaid(existing);
+
+		const quote = method === 'card'
+			? await this.surchargeService.quote(recordId, confirmationTokenId, dto.yeeldTransactionId)
+			: await this.surchargeService.baseQuote(recordId);
+
+		const { invoice } = await this.ensureInvoice(recordId, existing, quote, method === 'card' ? 'card' : 'bank');
+		return { quote, invoiceId: invoice.id };
 	}
 
 	/**
-	 * Creates a payment intent for Stripe Elements
-	 * @param recordId 
-	 * @returns { string } - The payment intent client secret
-	 * @throws { Error } - If the payment intent creation fails
+	 * Pays the onboarding fee with a ConfirmationToken from the deferred Payment Element.
+	 * Recalculates the surcharge (it must match what the customer was shown), makes sure the due
+	 * invoice matches that total (ensureInvoice), pays it with our own PaymentIntent and confirms it.
 	 */
-	async createPaymentIntent(
-		recordId: string,
-	): Promise<string> {
+	async pay(dto: PayDto): Promise<{ clientSecret: string; status: string }> {
+		return this.withRecordLock(dto.recordId, () => this.payLocked(dto));
+	}
+
+	private async payLocked(dto: PayDto): Promise<{ clientSecret: string; status: string }> {
+		const { recordId, confirmationTokenId, returnUrl } = dto;
+		const existing = await this.onboardingRepository.getStripePaymentRecord(recordId);
+		OnboardingService.assertNotPaid(existing);
+
+		const quote = await this.surchargeService.quote(recordId, confirmationTokenId, dto.yeeldTransactionId);
+		if (quote.surcharge !== dto.expectedSurcharge) {
+			throw new ConflictException('The payment amount changed. Please review the total and try again.');
+		}
+
+		// Pays the due invoice prepared for this method (or creates it now if the total changed).
+		const slot: InvoiceSlot = quote.paymentMethodType === 'card' ? 'card' : 'bank';
+		const { invoice, paymentIntent: reusable } = await this.ensureInvoice(recordId, existing, quote, slot);
+		let paymentIntentId = reusable?.id;
+
+		if (!paymentIntentId) {
+			const paymentIntent = await this.stripeService.createPaymentIntent(invoice, recordId, quote.yeeldTransactionId, quote.surcharge);
+			paymentIntentId = paymentIntent.id;
+
+			// Stored before confirming so the webhook can find the row by client_secret.
+			await this.onboardingRepository.storeStripePayment({
+				zohoRecordId: recordId,
+				clientSecret: paymentIntent.client_secret,
+				invoiceId: invoice.id,
+				paymentId: paymentIntent.id,
+				paymentStatus: paymentIntent.status,
+				errorMessage: null,
+			});
+		}
+
 		try {
-			const record = await this.onboardingRepository.findRecordById(recordId);
-			if (!record) {
-				throw new Error(`Record with ID ${recordId} not found`);
+			const confirmed = await this.stripeService.confirmPaymentIntent(paymentIntentId, confirmationTokenId, returnUrl, quote.surcharge > 0);
+			this.logger.log(`Payment ${confirmed.id} for record ${recordId}: ${confirmed.status}`);
+			if (confirmed.status === 'succeeded') {
+				// Our PaymentIntent is attached only once it has succeeded (Stripe's surcharge field is not available
+				// on invoice payments). The webhook attaches it too, for payments that succeed later (ACH, 3DS).
+				await this.stripeService.attachPaidPaymentIntent(invoice.id, confirmed.id);
 			}
-
-			const existingPaymentRecord = await this.onboardingRepository.getStripePaymentRecord(recordId);
-
-			if (existingPaymentRecord && existingPaymentRecord.clientSecret) {
-				this.logger.log(`Payment intent already exists for record: ${recordId}`);
-				return existingPaymentRecord.clientSecret;
-			} else {
-				const stripeCustomerId = record.stripeCustomerId;
-				const amount = record.amount * 100;
-				const paymentIntent = await this.stripeService.createPaymentIntent(recordId, stripeCustomerId, amount);
-				await this.onboardingRepository.storeStripePayment({
-					zohoRecordId: recordId,
-					clientSecret: paymentIntent.client_secret,
-					customerId: stripeCustomerId,
-					invoiceId: paymentIntent.invoice_id,
-				});
-				this.logger.log(`Payment intent created successfully for record: ${recordId}`);
-				return paymentIntent.client_secret;
+			// Persist right away so a reload or a second /pay sees the real state even before the webhook arrives.
+			await this.onboardingRepository.storeStripePayment({ zohoRecordId: recordId, paymentStatus: confirmed.status, errorMessage: null });
+			if (['succeeded', 'processing'].includes(confirmed.status)) {
+				// The invoice kept for the other method is no longer needed once this one is being paid.
+				await this.stripeService.voidUnusedInvoices(await this.onboardingRepository.getStripePaymentRecord(recordId), invoice.id);
 			}
+			return { clientSecret: confirmed.client_secret, status: confirmed.status };
 		} catch (error) {
-			this.logger.error(`Failed to create payment intent for record ${recordId}: ${error.message}`);
+			if (error?.type === 'StripeCardError') {
+				throw new BadRequestException(error.message);
+			}
 			throw error;
 		}
 	}
+
+	/**
+	 * Zoho Zip_Code as a string. A numeric Zoho field drops leading zeros (02134 -> 2134),
+	 * so all-digit values shorter than 5 are padded back to 5 digits.
+	 */
+	private static normalizeZipCode(value: unknown): string | null {
+		if (value === undefined || value === null) {
+			return null;
+		}
+		const zip = String(value).trim();
+		if (!zip) {
+			return null;
+		}
+		return /^\d{1,4}$/.test(zip) ? zip.padStart(5, '0') : zip;
+	}
+
+	private readonly recordLocks = new Map<string, Promise<unknown>>();
+
+	/**
+	 * Runs prepare-invoice / pay for one record one at a time, so two requests (double click, two tabs)
+	 * cannot both void the current invoice and each create a new one. In-process only: with several
+	 * backend instances a DB-level lock would be needed.
+	 */
+	private async withRecordLock<T>(recordId: string, task: () => Promise<T>): Promise<T> {
+		const previous = this.recordLocks.get(recordId) ?? Promise.resolve();
+		const run = previous.then(task);
+		const tail = run.catch(() => undefined);
+		this.recordLocks.set(recordId, tail);
+		try {
+			return await run;
+		} finally {
+			if (this.recordLocks.get(recordId) === tail) {
+				this.recordLocks.delete(recordId);
+			}
+		}
+	}
+
+	private static assertNotPaid(existing: any): void {
+		if (existing && OnboardingService.BLOCKING_PAYMENT_STATUSES.includes(existing.paymentStatus)) {
+			throw new BadRequestException(OnboardingService.ALREADY_PAID_MESSAGE);
+		}
+	}
+
+	/**
+	 * Makes sure the record has an open invoice for quote.total and makes it the active one (`invoiceId`,
+	 * the invoice pay and the webhook use).
+	 * Each method keeps its own invoice: `cardInvoiceId` for card, `bankInvoiceId` for ACH and bank transfer.
+	 * Switching method does not void the other method's invoice, so going back to card offers the same card
+	 * invoice again (same number), also after a reload. A tagged open invoice for the same total is reused,
+	 * so a debit card and ACH share one. This method's previous invoice is voided only when its total changed
+	 * (e.g. credit card -> debit card); the other method's invoice is voided once a payment goes through
+	 * (StripeService.voidUnusedInvoices).
+	 * Returns the invoice and our PaymentIntent on it when that PaymentIntent can still be confirmed.
+	 */
+	private async ensureInvoice(
+		recordId: string,
+		existing: any,
+		quote: SurchargeQuote,
+		slot: InvoiceSlot,
+	): Promise<{ invoice: Stripe.Invoice; paymentIntent: Stripe.PaymentIntent | null }> {
+		const surchargeAmount = quote.surcharge / 100;
+		const slotField = slot === 'card' ? 'cardInvoiceId' : 'bankInvoiceId';
+		const otherField = slot === 'card' ? 'bankInvoiceId' : 'cardInvoiceId';
+
+		const paymentIntent = existing?.paymentId ? await this.stripeService.retrievePaymentIntent(existing.paymentId) : null;
+		if (paymentIntent && ['processing', 'succeeded'].includes(paymentIntent.status)) {
+			throw new BadRequestException(OnboardingService.ALREADY_PAID_MESSAGE);
+		}
+
+		// In order of preference: this method's invoice, the other method's (same total, e.g. debit card and ACH),
+		// then the active invoice of a row from before per-method invoices.
+		const candidateIds: string[] = [...new Set<string>([existing?.[slotField], existing?.[otherField], existing?.invoiceId].filter(Boolean))];
+		const openInvoiceIds: string[] = [];
+		let invoice: Stripe.Invoice | null = null;
+		for (const id of candidateIds) {
+			const candidate = await this.stripeService.getInvoice(id);
+			if (candidate.status === 'paid') {
+				throw new BadRequestException(OnboardingService.ALREADY_PAID_MESSAGE);
+			}
+			if (candidate.status !== 'open') {
+				continue;
+			}
+			openInvoiceIds.push(id);
+			if (!invoice && candidate.metadata?.source === INVOICE_SOURCE_TAG && candidate.amount_due === quote.total) {
+				invoice = candidate;
+			}
+		}
+
+		// Only PaymentIntents we created (metadata.invoiceId) can be reused or cancelled. An invoice-owned
+		// PaymentIntent from the old flow cannot be cancelled directly; voiding its invoice cancels it.
+		const ourPaymentIntent = paymentIntent?.metadata?.invoiceId
+			&& OnboardingService.REUSABLE_PAYMENT_INTENT_STATUSES.includes(paymentIntent.status)
+			? paymentIntent
+			: null;
+		const reusable = invoice && ourPaymentIntent?.metadata.invoiceId === invoice.id ? ourPaymentIntent : null;
+		if (ourPaymentIntent && !reusable) {
+			// A new PaymentIntent is created for the active invoice at pay time; the unused one is cancelled
+			// even when its invoice is kept for the other method.
+			await this.stripeService.cancelPaymentIntent(ourPaymentIntent.id);
+		}
+
+		// Kept: the invoice used now and the other method's invoice. Anything else open is replaced.
+		const keep = new Set([invoice?.id, existing?.[otherField]].filter(Boolean));
+		for (const id of openInvoiceIds.filter((openId) => !keep.has(openId))) {
+			await this.stripeService.voidUnpaidInvoice(id);
+			this.logger.log(`Voided invoice ${id} for record ${recordId}: total changed or not from this flow`);
+		}
+
+		let customerId: string | undefined;
+		if (!invoice) {
+			const record = await this.onboardingRepository.findRecordById(recordId);
+			customerId = record.stripeCustomerId;
+			invoice = await this.stripeService.createSurchargedInvoice(
+				recordId, customerId, quote.baseAmount, quote.surcharge, quote.surchargeRate, quote.yeeldTransactionId,
+				!isSurchargeBypassed(record),
+			);
+			this.logger.log(`Created due invoice ${invoice.id} for record ${recordId} (total ${quote.total})`);
+		}
+
+		await this.onboardingRepository.storeStripePayment({
+			zohoRecordId: recordId,
+			...(customerId !== undefined ? { customerId } : {}),
+			invoiceId: invoice.id,
+			[slotField]: invoice.id,
+			hostedInvoiceUrl: invoice.hosted_invoice_url ?? null,
+			yeeldTransactionId: quote.yeeldTransactionId,
+			surchargeAmount,
+			surchargePercentage: quote.surchargeRate,
+			...(reusable ? {} : { clientSecret: null, paymentId: null, paymentStatus: null, errorMessage: null }),
+		});
+		return { invoice, paymentIntent: reusable };
+	}
+
+	private static readonly ALREADY_PAID_MESSAGE = 'A payment for this onboarding is already in progress or completed.';
+	private static readonly BLOCKING_PAYMENT_STATUSES = ['succeeded', 'processing', 'requires_action'];
+	private static readonly REUSABLE_PAYMENT_INTENT_STATUSES = ['requires_payment_method', 'requires_confirmation', 'requires_action'];
+
 
 	/**
 	 * Get all onboarding steps with their completion status for a specific record
@@ -239,6 +433,33 @@ export class OnboardingService {
 	 * @return {Promise<{ record: Record<string, any>, steps: any[], pandadoc_session_id: string }>} - The record data and onboarding steps
 	 * @throws {Error} - If there is an error during the fetch operation
 	 */
+	/**
+	 * Only the record fields the payment page uses (frontend/src/hooks/useOnboarding.ts). Internal Zoho
+	 * fields (Stripe customer, deal/contact/company IDs, Added_Time, Bypass_CC_Surcharge, ...) are not
+	 * sent to the browser. Add a field here only when the frontend reads it.
+	 */
+	static readonly PUBLIC_RECORD_FIELDS = [
+		'Customer_Email',
+		'zipCode',
+		'surchargeBypassed',
+		'Deactivated_Link',
+		'Company_Name',
+		'Amount',
+		'Calendly_Booking_URL',
+		'Agreement_Required',
+		'PandaDoc_ID',
+		'Custom_Pandadoc_URL',
+		'Stripe_Required',
+	] as const;
+
+	static toPublicRecord(record: Record<string, any>): Record<string, any> {
+		const publicRecord: Record<string, any> = {};
+		for (const field of OnboardingService.PUBLIC_RECORD_FIELDS) {
+			if (field in record) publicRecord[field] = record[field];
+		}
+		return publicRecord;
+	}
+
 	async getRecordWithSteps(recordId: string): Promise<{ record: Record<string, any>, steps: any[], pandadoc_session_id: string }> {
 		this.logger.log(`Fetching record data and steps for record: ${recordId}`);
 
@@ -248,7 +469,7 @@ export class OnboardingService {
 			// Deactivated link: frontend shows the expired screen, so skip PandaDoc/Stripe calls
 			if (record.Deactivated_Link === 'true') {
 				this.logger.log(`Record ${recordId} has a deactivated link, skipping further processing`);
-				return { record, steps: [], pandadoc_session_id: null };
+				return { record: OnboardingService.toPublicRecord(record), steps: [], pandadoc_session_id: null };
 			}
 
 			let pandadoc_session_id = null;
@@ -283,7 +504,7 @@ export class OnboardingService {
 
 			const steps = await this.getOnboardingSteps(recordId);
 
-			return { record, steps, pandadoc_session_id };
+			return { record: OnboardingService.toPublicRecord(record), steps, pandadoc_session_id };
 		} catch (error) {
 			this.logger.error(`Failed to fetch record with steps for ${recordId}: ${error.message}`);
 			throw error;
@@ -295,35 +516,74 @@ export class OnboardingService {
 
 		try {
 			const stripePaymentRecord = await this.onboardingRepository.getStripePaymentRecord(recordId);
-			if (!stripePaymentRecord) {
-				throw new Error(`No Stripe payment record found for record ID ${recordId}`);
+			if (!stripePaymentRecord?.invoiceId) {
+				throw new NotFoundException('No receipt is available yet.');
 			}
-			return stripePaymentRecord.hostedInvoiceUrl;
+			// The hosted invoice page also takes payments, so its link is handed out only once the invoice
+			// is paid; customers pay through our own payment page only.
+			const invoice = await this.stripeService.getInvoice(stripePaymentRecord.invoiceId);
+			if (invoice.status !== 'paid') {
+				throw new NotFoundException('Your receipt will be available once the payment has completed.');
+			}
+			return invoice.hosted_invoice_url;
 		} catch (error) {
 			this.logger.error(`Failed to download invoice for record ${recordId}: ${error.message}`);
 			throw error;
 		}
 	}
 
-	async downloadDueInvoice(recordId: string): Promise<string> {
-		this.logger.log(`Downloading due invoice for record: ${recordId}`);
+	/**
+	 * PDF link of the due invoice: the one kept for `method` (card, or ACH/bank transfer), or the active
+	 * invoice when no method is given.
+	 */
+	async downloadDueInvoice(recordId: string, method?: PaymentMethodChoice): Promise<string> {
+		this.logger.log(`Downloading due invoice for record: ${recordId}${method ? ` (${method})` : ''}`);
 
 		try {
 			const stripePaymentRecord = await this.onboardingRepository.getStripePaymentRecord(recordId);
+			const invoiceId = OnboardingService.dueInvoiceId(stripePaymentRecord, method);
 
-			if (!stripePaymentRecord || !stripePaymentRecord.invoiceId) {
-				throw new Error(`No Invoice found for record ID ${recordId}`);
+			if (!invoiceId) {
+				// The due invoice is created once the customer picks a payment method (prepare-invoice).
+				throw new NotFoundException('Choose a payment method to get your invoice.');
 			}
 
-			const invoice = await this.stripeService.getInvoice(stripePaymentRecord.invoiceId);
+			const invoice = await this.stripeService.getInvoice(invoiceId);
 			if (!invoice) {
 				throw new Error(`No Stripe payment record found for record ID ${recordId}`);
+			}
+			// A voided invoice (method switched, or voided in the Dashboard) is never handed out;
+			// choosing a payment method again prepares a new one.
+			if (invoice.status === 'void') {
+				throw new NotFoundException('Choose a payment method to get your invoice.');
 			}
 			return invoice.invoice_pdf || '';
 		} catch (error) {
 			this.logger.error(`Failed to download due invoice for record ${recordId}: ${error.message}`);
 			throw error;
 		}
+	}
+
+	/**
+	 * Which methods already have a due invoice to download (open, not voided), so the payment page can
+	 * offer the kept card invoice again after the customer switched method or reloaded.
+	 */
+	async getDueInvoices(recordId: string): Promise<{ card: boolean; bank: boolean }> {
+		const record = await this.onboardingRepository.getStripePaymentRecord(recordId);
+		const isOpen = async (invoiceId: string | null | undefined) =>
+			invoiceId ? (await this.stripeService.getInvoice(invoiceId)).status === 'open' : false;
+		const [card, bank] = await Promise.all([isOpen(record?.cardInvoiceId), isOpen(record?.bankInvoiceId)]);
+		return { card, bank };
+	}
+
+	private static dueInvoiceId(record: any, method?: PaymentMethodChoice): string | null {
+		if (!record) {
+			return null;
+		}
+		if (!method) {
+			return record.invoiceId ?? null;
+		}
+		return (method === 'card' ? record.cardInvoiceId : record.bankInvoiceId) ?? null;
 	}
 
 	async checkPaymentStatus(recordId: string): Promise<{ status: string, isMicrodeposits: boolean }> {
@@ -333,7 +593,8 @@ export class OnboardingService {
 			const paymentRecord = await this.onboardingRepository.getStripePaymentRecord(recordId);
 
 			if (!paymentRecord) {
-				throw new Error(`Payment intent with ID ${recordId} not found`);
+				// No payment yet: the row is created only when the customer clicks Pay.
+				return { status: null, isMicrodeposits: false };
 			}
 
 			let isMicrodeposits = false;

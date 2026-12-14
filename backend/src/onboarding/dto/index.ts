@@ -1,4 +1,4 @@
-import { IsString, IsNotEmpty, IsOptional, IsNumber } from 'class-validator';
+import { IsString, IsNotEmpty, IsOptional, IsNumber, IsInt, Min, IsUrl, IsIn } from 'class-validator';
 import { Transform } from 'class-transformer';
 
 export class GetRecordByIdDto {
@@ -18,10 +18,69 @@ export class CompleteStepDto {
 	stepId: number;
 }
 
-export class CreatePaymentIntentDto {
+export class PayDto {
 	@IsString()
 	@IsNotEmpty()
 	recordId: string;
+
+	@IsString()
+	@IsNotEmpty()
+	confirmationTokenId: string;
+
+	@IsOptional()
+	@IsString()
+	yeeldTransactionId?: string;
+
+	@IsInt()
+	@Min(0)
+	expectedSurcharge: number;
+
+	@IsUrl({ require_tld: false })
+	returnUrl: string;
+}
+
+export class CalculateSurchargeDto {
+	@IsString()
+	@IsNotEmpty()
+	recordId: string;
+
+	@IsString()
+	@IsNotEmpty()
+	confirmationTokenId: string;
+
+	@IsOptional()
+	@IsString()
+	yeeldTransactionId?: string;
+}
+
+export const PAYMENT_METHOD_CHOICES = ['card', 'us_bank_account', 'customer_balance'] as const;
+export type PaymentMethodChoice = (typeof PAYMENT_METHOD_CHOICES)[number];
+
+export class PrepareInvoiceDto {
+	@IsString()
+	@IsNotEmpty()
+	recordId: string;
+
+	@IsIn(PAYMENT_METHOD_CHOICES)
+	method: PaymentMethodChoice;
+
+	@IsOptional()
+	@IsString()
+	confirmationTokenId?: string;
+
+	@IsOptional()
+	@IsString()
+	yeeldTransactionId?: string;
+}
+
+export class DownloadDueInvoiceDto {
+	@IsString()
+	@IsNotEmpty()
+	recordId: string;
+
+	@IsOptional()
+	@IsIn(PAYMENT_METHOD_CHOICES)
+	method?: PaymentMethodChoice;
 }
 
 export class CheckPaymentStatusDto {

@@ -1,10 +1,10 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react'
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import { io, Socket } from 'socket.io-client';
 import { Button } from './ui/button'
 import { useOnboardingContext } from '../contexts/OnboardingContext'
-import { checkPaymentStatus, createPaymentIntent, downloadInvoice } from '../services/onboardingService'
+import { ApiRequestError, checkPaymentStatus, downloadInvoice, getDueInvoices, pay, prepareInvoice } from '../services/onboardingService'
 import PaymentStatusModal from './PaymentStatusModal'
-import type { PaymentIntentRequest } from '../types/onboarding.types'
+import type { DueInvoices, PaymentMethodChoice, SurchargeQuote } from '../types/onboarding.types'
 import {
     Elements,
     useStripe,
@@ -19,10 +19,28 @@ interface StripeCheckoutProps {
     handleStepComplete: (completed: boolean) => void;
 }
 
+type PaymentStatus = 'idle' | 'processing' | 'succeeded' | 'failed';
+
+interface PaymentStatusApi {
+    paymentStatus: PaymentStatus;
+    applyPaymentStatus: (status: string, nextActionType?: string) => void;
+    showFailure: (errorMessage: string) => void;
+    clearStatus: () => void;
+}
+
 interface CheckoutFormProps {
-    handleStepComplete: (completed: boolean) => void;
     recordId: string;
     email: string;
+    /** Zoho zip code, sent to Stripe as the billing ZIP so the Payment Element does not ask for one. */
+    zipCode: string | null;
+    bypassCcSurcharge: boolean;
+    method: PaymentMethodChoice;
+    status: PaymentStatusApi;
+    yeeldTransactionIdRef: React.MutableRefObject<string | null>;
+    onChangeMethod: () => void;
+    onInvoicePrepared: () => void;
+    /** Reloads which invoices exist, after a failed prepare-invoice may have replaced one. */
+    onInvoicePrepareFailed: () => void;
 }
 
 interface Appearance extends StripeAppearance {
@@ -33,6 +51,31 @@ interface Appearance extends StripeAppearance {
 }
 
 const stripePromise = loadStripe(env.STRIPE_PUBLISHABLE_KEY);
+
+const PAYMENT_METHODS: { value: PaymentMethodChoice; label: string; description: string }[] = [
+    { value: 'card', label: 'Card', description: 'Credit or debit card' },
+    { value: 'us_bank_account', label: 'Bank account (ACH)', description: 'US bank debit' },
+    { value: 'customer_balance', label: 'Bank transfer', description: 'Transfer to our account' },
+];
+
+const SURCHARGE_DISCLOSURE =
+    'Credit cards only: a surcharge of up to 3% may apply and does not exceed our cost of card acceptance. No surcharge for debit cards, ACH or bank transfer.';
+
+const SURCHARGE_UNAVAILABLE_MESSAGE =
+    'We could not calculate the credit card surcharge right now. Please try again, or pay with a debit card, ACH or bank transfer.';
+
+const paymentErrorMessage = (err: unknown): string => {
+    if (err instanceof ApiRequestError && err.status === 503) {
+        return SURCHARGE_UNAVAILABLE_MESSAGE;
+    }
+    return err instanceof Error ? err.message : 'An unexpected payment error occurred.';
+};
+
+/** ACH and bank transfer share one invoice; card has its own. */
+const invoiceGroup = (method: PaymentMethodChoice): keyof DueInvoices => (method === 'card' ? 'card' : 'bank');
+
+const formatCents = (cents: number) =>
+    (cents / 100).toLocaleString('en-US', { style: 'currency', currency: 'USD' });
 
 const appearance: Appearance = {
     theme: 'flat',
@@ -78,21 +121,61 @@ const appearance: Appearance = {
     }
 };
 
-const CheckoutForm: React.FC<CheckoutFormProps> = ({ handleStepComplete, recordId, email }) => {
-    const [isLoading, setIsLoading] = useState(false);
+/** Gold submit/continue button in THE WELL style. */
+const GoldButton: React.FC<{
+    disabled: boolean;
+    loading: boolean;
+    type?: 'button' | 'submit';
+    onClick?: () => void;
+    children: React.ReactNode;
+}> = ({ disabled, loading, type = 'submit', onClick, children }) => (
+    <Button
+        type={type}
+        onClick={onClick}
+        disabled={disabled}
+        className={`px-6 py-3 w-full rounded-md font-medium transition-all duration-200 ${disabled
+            ? 'opacity-70 cursor-not-allowed'
+            : 'transform hover:-translate-y-0.5 hover:shadow-lg'
+            }`}
+        style={{
+            backgroundColor: disabled ? '#D4BC76' : '#BE9E44',
+            color: '#fff',
+        }}
+        onMouseOver={(e) => {
+            if (!disabled) {
+                e.currentTarget.style.backgroundColor = '#967D35'
+            }
+        }}
+        onMouseOut={(e) => {
+            if (!disabled) {
+                e.currentTarget.style.backgroundColor = '#BE9E44'
+            }
+        }}
+    >
+        {loading ? (
+            <span className="flex items-center justify-center space-x-2">
+                <svg className="animate-spin h-5 w-5 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                    <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                    <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                </svg>
+                <span>Processing...</span>
+            </span>
+        ) : children}
+    </Button>
+);
+
+/**
+ * Payment status for the record: initial check on load, live updates over Socket.IO and the status modal state.
+ * Lives above the per-method Elements so switching payment method does not reconnect the socket.
+ */
+const usePaymentStatus = (recordId: string, handleStepComplete: (completed: boolean) => void) => {
     const [message, setMessage] = useState<string | null>(null);
-    const [paymentStatus, setPaymentStatus] = useState<'idle' | 'processing' | 'succeeded' | 'failed'>('idle');
+    const [paymentStatus, setPaymentStatus] = useState<PaymentStatus>('idle');
     const [showStatusModal, setShowStatusModal] = useState(false);
-    const [socketConnected, setSocketConnected] = useState(false);
-    const [isPaymentElementReady, setIsPaymentElementReady] = useState(false);
-    const stripe = useStripe();
-    const elements = useElements();
     const socketRef = useRef<Socket | null>(null);
     const { setnextAction } = useOnboardingContext();
 
     useEffect(() => {
-        console.info(socketConnected);
-
         if (recordId) {
             const fetchPaymentStatus = async () => {
                 try {
@@ -130,7 +213,6 @@ const CheckoutForm: React.FC<CheckoutFormProps> = ({ handleStepComplete, recordI
             socketRef.current = socket;
 
             socket.on('connect', () => {
-                setSocketConnected(true);
                 socket.emit('join', { recordID: recordId });
             });
 
@@ -148,19 +230,9 @@ const CheckoutForm: React.FC<CheckoutFormProps> = ({ handleStepComplete, recordI
                 if (handleStepComplete) {
                     handleStepComplete(true);
                 }
-                setIsLoading(false);
-            });
-
-            socket.on('connect_error', () => {
-                setSocketConnected(false);
-            });
-
-            socket.on('disconnect', () => {
-                setSocketConnected(false);
             });
 
             socket.on('reconnect', () => {
-                setSocketConnected(true);
                 socket.emit('join', { recordID: recordId });
             });
         }
@@ -169,10 +241,122 @@ const CheckoutForm: React.FC<CheckoutFormProps> = ({ handleStepComplete, recordI
             if (socketRef.current) {
                 socketRef.current.disconnect();
                 socketRef.current = null;
-                setSocketConnected(false);
             }
         };
     }, [recordId]);
+
+    const applyPaymentStatus = useCallback((status: string, nextActionType?: string) => {
+        switch (status) {
+            case 'succeeded':
+                setMessage('Payment successful!');
+                setPaymentStatus('succeeded');
+                setShowStatusModal(true);
+                if (handleStepComplete) {
+                    handleStepComplete(true);
+                }
+                break;
+
+            case 'processing':
+                setMessage('Processing your payment – please don’t refresh or close this window.');
+                setPaymentStatus('processing');
+                setShowStatusModal(true);
+                break;
+
+            case 'requires_action':
+                if (nextActionType === 'verify_with_microdeposits') {
+                    setnextAction(true);
+                }
+                break;
+
+            default:
+                setMessage(`Payment status: ${status}`);
+                setShowStatusModal(true);
+                break;
+        }
+    }, [handleStepComplete, setnextAction]);
+
+    const showFailure = useCallback((errorMessage: string) => {
+        setMessage(errorMessage);
+        setShowStatusModal(true);
+        setPaymentStatus('failed');
+    }, []);
+
+    const clearStatus = useCallback(() => {
+        setShowStatusModal(false);
+        setPaymentStatus('idle');
+        setMessage(null);
+    }, []);
+
+    return { message, paymentStatus, showStatusModal, applyPaymentStatus, showFailure, clearStatus };
+};
+
+/** Steps 2-4: the Stripe form for the chosen method, then (card only, with or without a surcharge) the review. */
+const CheckoutForm: React.FC<CheckoutFormProps> = ({
+    recordId, email, zipCode, bypassCcSurcharge, method, status, yeeldTransactionIdRef, onChangeMethod, onInvoicePrepared, onInvoicePrepareFailed,
+}) => {
+    // Zoho is the only source of the ZIP (it also drives the surcharge), so Stripe's own Country/ZIP
+    // fields are hidden and the Zoho values are passed instead. Without a Zoho ZIP, Stripe asks as before.
+    const useZohoAddress = Boolean(zipCode);
+    const [isLoading, setIsLoading] = useState(false);
+    const [isPaymentElementReady, setIsPaymentElementReady] = useState(false);
+    const [step, setStep] = useState<'details' | 'review'>('details');
+    const [quote, setQuote] = useState<SurchargeQuote | null>(null);
+    const [confirmationTokenId, setConfirmationTokenId] = useState<string | null>(null);
+    const stripe = useStripe();
+    const elements = useElements();
+    const { applyPaymentStatus, showFailure, clearStatus, paymentStatus } = status;
+
+    const resetToDetails = () => {
+        setStep('details');
+        setQuote(null);
+        setConfirmationTokenId(null);
+    };
+
+    const submitPayment = async (tokenId: string, expectedSurcharge: number, yeeldTransactionId: string | null) => {
+        if (!stripe) {
+            return;
+        }
+
+        try {
+            const result = await pay({
+                recordId,
+                confirmationTokenId: tokenId,
+                yeeldTransactionId: yeeldTransactionId ?? undefined,
+                expectedSurcharge,
+                returnUrl: window.location.href,
+            });
+
+            if (result.status !== 'requires_action') {
+                applyPaymentStatus(result.status);
+                return;
+            }
+
+            const { paymentIntent: pending } = await stripe.retrievePaymentIntent(result.clientSecret);
+            if (pending?.next_action?.type === 'verify_with_microdeposits') {
+                applyPaymentStatus('requires_action', 'verify_with_microdeposits');
+                return;
+            }
+
+            const { error, paymentIntent } = await stripe.handleNextAction({ clientSecret: result.clientSecret });
+            if (error) {
+                resetToDetails();
+                showFailure(error.message || 'Payment authentication failed.');
+                return;
+            }
+            if (paymentIntent) {
+                applyPaymentStatus(paymentIntent.status, paymentIntent.next_action?.type);
+            }
+        } catch (err) {
+            console.error('Payment error:', err);
+            // A ConfirmationToken is single-use, so any retry starts again from the Payment Element.
+            resetToDetails();
+            if (err instanceof ApiRequestError && err.status === 409) {
+                showFailure('The payment total changed. Please review it and click Pay again.');
+                return;
+            }
+            showFailure(paymentErrorMessage(err));
+        }
+    };
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
@@ -182,90 +366,90 @@ const CheckoutForm: React.FC<CheckoutFormProps> = ({ handleStepComplete, recordI
         }
 
         setIsLoading(true);
-        setMessage(null);
-        setShowStatusModal(false);
+        clearStatus();
 
         try {
-            const { error, paymentIntent } = await stripe.confirmPayment({
-                elements,
-                confirmParams: {
-                    return_url: window.location.href,
-                    payment_method_data: {
-                        billing_details: {
-                            email: email,
-                        }
-                    }
-                },
-                redirect: 'if_required',
-            });
-
-            if (error) {
-                setMessage(error.message || 'An unexpected error occurred.');
-                setIsLoading(false);
-                setShowStatusModal(true);
-                setPaymentStatus('failed');
+            if (step === 'review' && quote && confirmationTokenId) {
+                await submitPayment(confirmationTokenId, quote.surcharge, quote.yeeldTransactionId);
                 return;
             }
 
-            if (paymentIntent) {
-                switch (paymentIntent.status) {
-                    case 'succeeded':
-                        setMessage('Payment successful!');
-                        setPaymentStatus('succeeded');
-                        setShowStatusModal(true);
-                        if (handleStepComplete) {
-                            handleStepComplete(true);
-                        }
-                        setIsLoading(false);
-                        break;
-
-                    case 'processing': {
-                    const processingMessage = `Processing your payment – please don’t refresh or close this window.`;
-                        setMessage(processingMessage);
-                        setPaymentStatus('processing');
-                        setShowStatusModal(true);
-                        setIsLoading(false);
-                        break;
-                    }
-
-                    case 'requires_action':
-                        if (paymentIntent.next_action?.type === 'verify_with_microdeposits') {
-                            setnextAction(true);
-                        }
-                        setIsLoading(false);
-                        break;
-
-                    default:
-                        setMessage(`Payment status: ${paymentIntent.status}`);
-                        setShowStatusModal(true);
-                        setIsLoading(false);
-                        break;
-                }
+            const { error: submitError } = await elements.submit();
+            if (submitError) {
+                return;
             }
+
+            const { error, confirmationToken } = await stripe.createConfirmationToken({
+                elements,
+                params: {
+                    payment_method_data: {
+                        billing_details: {
+                            email: email,
+                            ...(useZohoAddress && zipCode
+                                ? { address: { country: 'US', postal_code: zipCode } }
+                                : {}),
+                        }
+                    },
+                    return_url: window.location.href,
+                },
+            });
+
+            if (error || !confirmationToken) {
+                showFailure(error?.message || 'An unexpected error occurred.');
+                return;
+            }
+
+            if (method !== 'card') {
+                // ACH and bank transfer are never surcharged; their invoice was prepared on the method screen.
+                await submitPayment(confirmationToken.id, 0, null);
+                return;
+            }
+
+            // Card: now that we know credit vs debit, quote the surcharge and prepare the invoice for that total.
+            const prepared = await prepareInvoice({
+                recordId,
+                method: 'card',
+                confirmationTokenId: confirmationToken.id,
+                yeeldTransactionId: yeeldTransactionIdRef.current ?? undefined,
+            }).catch((err) => {
+                onInvoicePrepareFailed();
+                throw err;
+            });
+            onInvoicePrepared();
+            if (prepared.quote.yeeldTransactionId) {
+                yeeldTransactionIdRef.current = prepared.quote.yeeldTransactionId;
+            }
+
+            // Every card payment gets the review, even with no surcharge, so the customer sees the total
+            // and can download the invoice before paying.
+            setQuote(prepared.quote);
+            setConfirmationTokenId(confirmationToken.id);
+            setStep('review');
         } catch (err) {
-            const errorMessage = err instanceof Error
-                ? err.message
-                : 'An unexpected payment error occurred.';
-
-            console.error('Stripe confirmPayment error:', err);
-            setMessage(errorMessage);
+            console.error('Payment error:', err);
+            showFailure(paymentErrorMessage(err));
+        } finally {
             setIsLoading(false);
-            setShowStatusModal(true);
-            setPaymentStatus('failed');
         }
-    };
-
-    const handleCloseModal = () => {
-        setShowStatusModal(false);
-        setPaymentStatus('idle');
-        setMessage(null);
     };
 
     const isPaymentUnavailable = isLoading || !stripe || !elements || !isPaymentElementReady || paymentStatus === 'processing';
 
+    const buttonLabel = step === 'review' && quote
+        ? `Confirm and pay ${formatCents(quote.total)}`
+        : method === 'card' ? 'Continue' : 'Pay Now';
+
     return (
         <form onSubmit={handleSubmit} className="w-full">
-            <div className="mb-4 sm:mb-6 max-w-lg mx-auto">
+            <div className={`mb-4 sm:mb-6 max-w-lg mx-auto ${step === 'review' ? 'hidden' : ''}`}>
+                <button
+                    type="button"
+                    onClick={onChangeMethod}
+                    disabled={isLoading}
+                    className="mb-3 text-sm font-medium underline text-gray-700 hover:text-gray-900 disabled:opacity-50"
+                >
+                    ← Choose a different payment method
+                </button>
                 <div className="border border-gray-300 rounded-md p-3 sm:p-4 bg-white shadow-sm transition-all hover:shadow">
                     <PaymentElement
                         onReady={() => setIsPaymentElementReady(true)}
@@ -278,100 +462,180 @@ const CheckoutForm: React.FC<CheckoutFormProps> = ({ handleStepComplete, recordI
                             },
                             fields: {
                                 billingDetails: {
-                                    email: 'never'
+                                    email: 'never',
+                                    ...(useZohoAddress
+                                        ? { address: { country: 'never', postalCode: 'never' } }
+                                        : {}),
                                 }
                             },
-                            paymentMethodOrder: ['card', 'us_bank_account'],
+                            // Link (and the Klarna it offers as a funding source) would confirm as type `link`,
+                            // which our PaymentIntent does not accept and which would skip the credit card surcharge.
+                            wallets: { link: 'never' },
                         }}
                     />
                 </div>
+                {method === 'card' && !bypassCcSurcharge && (
+                    <p className="mt-3 text-xs text-gray-500 leading-relaxed">
+                        {SURCHARGE_DISCLOSURE} The exact amount is shown before you pay.
+                    </p>
+                )}
             </div>
 
-            {showStatusModal && paymentStatus !== 'idle' && message && (
-                <PaymentStatusModal
-                    status={paymentStatus}
-                    message={message}
-                    onClose={paymentStatus === 'failed' ? handleCloseModal : undefined}
-                />
+            {step === 'review' && quote && (
+                <div className="mb-4 sm:mb-6 max-w-lg mx-auto border border-gray-300 rounded-md p-3 sm:p-4 bg-white shadow-sm">
+                    <h2 className="text-sm font-semibold text-gray-900 mb-3">Review your payment</h2>
+                    <dl className="space-y-2 text-sm">
+                        <div className="flex justify-between">
+                            <dt className="text-gray-600">Engagement Setup Fee</dt>
+                            <dd className="text-gray-900">{formatCents(quote.baseAmount)}</dd>
+                        </div>
+                        {quote.surcharge > 0 && (
+                            <div className="flex justify-between">
+                                <dt className="text-gray-600">
+                                    Credit card surcharge{quote.surchargeRate !== null ? ` (${quote.surchargeRate}%)` : ''}
+                                </dt>
+                                <dd className="text-gray-900">{formatCents(quote.surcharge)}</dd>
+                            </div>
+                        )}
+                        <div className="flex justify-between border-t border-gray-200 pt-2 font-semibold">
+                            <dt className="text-gray-900">Total</dt>
+                            <dd className="text-gray-900">{formatCents(quote.total)}</dd>
+                        </div>
+                    </dl>
+                    {quote.surcharge > 0 && (
+                        <p className="mt-3 text-xs text-gray-500 leading-relaxed">
+                            This surcharge applies because you are paying with a credit card. It does not exceed our cost of card acceptance.
+                            Pay with a debit card, ACH or bank transfer to avoid it.
+                        </p>
+                    )}
+                    <button
+                        type="button"
+                        onClick={onChangeMethod}
+                        disabled={isLoading}
+                        className="mt-3 text-sm font-medium underline text-gray-700 hover:text-gray-900 disabled:opacity-50"
+                    >
+                        Choose a different payment method
+                    </button>
+                </div>
             )}
 
             <div className="max-w-lg mx-auto">
-                <Button
-                    type="submit"
-                    disabled={isPaymentUnavailable}
-                    className={`px-6 py-3 w-full rounded-md font-medium transition-all duration-200 ${isPaymentUnavailable
-                        ? 'opacity-70 cursor-not-allowed'
-                        : 'transform hover:-translate-y-0.5 hover:shadow-lg'
-                        }`}
-                    style={{
-                        backgroundColor: isPaymentUnavailable ? '#D4BC76' : '#BE9E44',
-                        color: '#fff',
-                    }}
-                    onMouseOver={(e) => {
-                        if (!isPaymentUnavailable) {
-                            e.currentTarget.style.backgroundColor = '#967D35'
-                        }
-                    }}
-                    onMouseOut={(e) => {
-                        if (!isPaymentUnavailable) {
-                            e.currentTarget.style.backgroundColor = '#BE9E44'
-                        }
-                    }}
-                >
-                    {isLoading ? (
-                        <span className="flex items-center justify-center space-x-2">
-                            <svg className="animate-spin h-5 w-5 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-                                <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-                                <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-                            </svg>
-                            <span>Processing...</span>
-                        </span>
-                    ) : 'Pay Now'}
-                </Button>
+                <GoldButton disabled={isPaymentUnavailable} loading={isLoading}>
+                    {buttonLabel}
+                </GoldButton>
             </div>
         </form>
     );
 };
 
+/** Step 1: our own payment method screen. */
+const PaymentMethodSelector: React.FC<{
+    selected: PaymentMethodChoice;
+    onSelect: (method: PaymentMethodChoice) => void;
+    onContinue: () => void;
+    busy: boolean;
+}> = ({ selected, onSelect, onContinue, busy }) => (
+    <div className="w-full max-w-lg mx-auto">
+        <h2 className="text-sm font-semibold text-gray-900 mb-3">Choose how to pay</h2>
+        <div className="space-y-3 mb-4 sm:mb-6" role="radiogroup" aria-label="Payment method">
+            {PAYMENT_METHODS.map((option) => {
+                const isSelected = option.value === selected;
+                return (
+                    <button
+                        key={option.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={isSelected}
+                        onClick={() => onSelect(option.value)}
+                        disabled={busy}
+                        className={`w-full text-left border rounded-md p-3 sm:p-4 bg-white shadow-sm transition-all hover:shadow flex items-start gap-3 ${isSelected ? 'border-[#BE9E44] ring-1 ring-[#BE9E44]' : 'border-gray-300'}`}
+                    >
+                        <span className={`mt-1 h-4 w-4 shrink-0 rounded-full border-2 ${isSelected ? 'border-[#BE9E44] bg-[#BE9E44]' : 'border-gray-400'}`} />
+                        <span>
+                            <span className="block text-sm font-semibold text-gray-900">{option.label}</span>
+                            <span className="block text-xs text-gray-500">{option.description}</span>
+                        </span>
+                    </button>
+                );
+            })}
+        </div>
+        <GoldButton type="button" onClick={onContinue} disabled={busy} loading={busy}>
+            Continue
+        </GoldButton>
+    </div>
+);
+
 const StripeCheckout: React.FC<StripeCheckoutProps> = ({ handleStepComplete }) => {
-    const [clientSecret, setClientSecret] = useState<string | null>(null);
-    const [error, setError] = useState<string | null>(null);
-    const { recordId, companyName, amount, email } = useOnboardingContext();
+    const { recordId, companyName, amount, email, zipCode, bypassCcSurcharge } = useOnboardingContext();
+    const amountInCents = Math.round(Number(amount) * 100);
+    const hasValidAmount = Number.isFinite(amountInCents) && amountInCents > 0;
+    const [method, setMethod] = useState<PaymentMethodChoice | null>(null);
+    const [selectedMethod, setSelectedMethod] = useState<PaymentMethodChoice>('card');
+    const [isPreparing, setIsPreparing] = useState(false);
+    // Which methods have a due invoice kept for them (card, or ACH/bank transfer). Loaded from the backend,
+    // so the card invoice is offered again after switching method or reloading. Only the invoice for the
+    // method on screen is offered, so an ACH invoice is not downloaded on the card step.
+    const [dueInvoices, setDueInvoices] = useState<DueInvoices>({ card: false, bank: false });
+    const yeeldTransactionIdRef = useRef<string | null>(null);
+    const status = usePaymentStatus(recordId, handleStepComplete);
 
-    useEffect(() => {
-        if (recordId) {
-            const fetchPaymentIntent = async () => {
-                try {
-                    const request: PaymentIntentRequest = { recordId };
-                    const response = await createPaymentIntent(request);
+    // One deferred Elements instance per chosen method (keyed below), showing only that method.
+    const options: StripeElementsOptions = useMemo(() => ({
+        mode: 'payment',
+        amount: hasValidAmount ? amountInCents : 0,
+        currency: 'usd',
+        paymentMethodTypes: method ? [method] : ['card'],
+        appearance,
+    }), [amountInCents, hasValidAmount, method]);
 
-                    if (response.data) {
-                        setClientSecret(response.data);
-                    } else {
-                        setError('No client secret returned from the server');
-                    }
-                } catch (err) {
-                    setError('Failed to initialize payment process. Please try again.');
-                    console.error('Stripe payment intent error:', err);
-                }
-            };
-
-            fetchPaymentIntent();
+    const refreshDueInvoices = useCallback(async () => {
+        try {
+            setDueInvoices(await getDueInvoices(recordId));
+        } catch (err) {
+            console.error('Load due invoices error:', err);
         }
     }, [recordId]);
 
-    const options: StripeElementsOptions = useMemo(() => ({
-        clientSecret: clientSecret || '',
-        appearance,
-    }), [clientSecret]);
+    useEffect(() => {
+        if (recordId) {
+            refreshDueInvoices();
+        }
+    }, [recordId, refreshDueInvoices]);
+
+    const markInvoiceReady = (choice: PaymentMethodChoice) =>
+        setDueInvoices((prev) => ({ ...prev, [invoiceGroup(choice)]: true }));
+
+    const handleContinue = async () => {
+        if (selectedMethod !== 'card') {
+            // ACH and bank transfer have no surcharge, so the due invoice can be prepared right away.
+            setIsPreparing(true);
+            status.clearStatus();
+            try {
+                await prepareInvoice({ recordId, method: selectedMethod });
+                markInvoiceReady(selectedMethod);
+            } catch (err) {
+                console.error('Prepare invoice error:', err);
+                refreshDueInvoices();
+                status.showFailure(paymentErrorMessage(err));
+                return;
+            } finally {
+                setIsPreparing(false);
+            }
+        }
+        setMethod(selectedMethod);
+    };
+
+    // Download Invoice is shown only once a due invoice exists for the method on screen.
+    const isInvoiceReady = method !== null && dueInvoices[invoiceGroup(method)];
 
     const handleDownloadInvoice = async () => {
+        if (!isInvoiceReady || method === null) return;
         try {
-            const data = await downloadInvoice(recordId);
-            if (data) {
+            const data = await downloadInvoice(recordId, method);
+            if (data?.data) {
                 window.open(data.data, '_blank');
             } else {
-                console.error('Could not download invoice. Please contact support.');
+                console.error('Download invoice returned no URL');
             }
         } catch (err) {
             console.error('Error downloading invoice:', err);
@@ -416,6 +680,7 @@ const StripeCheckout: React.FC<StripeCheckoutProps> = ({ handleStepComplete }) =
                                 alt="Visual Card"
                                 className="w-full max-w-[30rem] h-auto aspect-[16/9] object-cover rounded-2xl shadow-2xl border border-white/20 bg-white/10 backdrop-blur-sm"
                             />
+                            {isInvoiceReady && (
                             <button
                                 className="absolute top-4 left-1/2 transform -translate-x-1/2 px-3 sm:px-4 py-1.5 sm:py-2 rounded-full shadow-lg transition-all duration-200 text-sm sm:text-base font-medium"
                                 style={{
@@ -429,6 +694,7 @@ const StripeCheckout: React.FC<StripeCheckoutProps> = ({ handleStepComplete }) =
                             >
                                 Download Invoice
                             </button>
+                            )}
                         </div>
                     </div>
                 </div>
@@ -448,23 +714,8 @@ const StripeCheckout: React.FC<StripeCheckoutProps> = ({ handleStepComplete }) =
                         </p>
                     </div>
 
-                    {/* Error Message */}
-                    {error && (
-                        <div className="p-2 sm:p-3 mb-4 rounded-lg bg-red-50 border border-red-200 text-red-700">
-                            <div className="flex items-start">
-                                <svg className="h-3 w-3 sm:h-4 sm:w-4 text-red-400 mr-2 mt-0.5 flex-shrink-0" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor">
-                                    <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM8.707 7.293a1 1 0 00-1.414 1.414L8.586 10l-1.293 1.293a1 1 0 101.414 1.414L10 11.414l1.293 1.293a1 1 0 001.414-1.414L11.414 10l1.293-1.293a1 1 0 00-1.414-1.414L10 8.586 8.707 7.293z" clipRule="evenodd" />
-                                </svg>
-                                <div>
-                                    <span className="font-medium text-xs sm:text-sm">Payment Error</span>
-                                    <p className="mt-1 text-xs sm:text-sm">{error}</p>
-                                </div>
-                            </div>
-                        </div>
-                    )}
-
                     {/* Payment Form */}
-                    {!clientSecret ? (
+                    {!hasValidAmount ? (
                         <div className="flex flex-col items-center justify-center py-4 sm:py-6">
                             <div className="relative">
                                 <div className="animate-spin rounded-full h-5 w-5 sm:h-6 sm:w-6 border-2 border-gray-200 border-t-well-gold"></div>
@@ -474,14 +725,38 @@ const StripeCheckout: React.FC<StripeCheckoutProps> = ({ handleStepComplete }) =
                         </div>
                     ) : (
                         <div className="bg-white border border-gray-200 rounded-lg p-3 sm:p-6 shadow-sm hover:shadow-md transition-all duration-200">
-                            <Elements stripe={stripePromise} options={options}>
-                                <CheckoutForm
-                                    handleStepComplete={handleStepComplete}
-                                    recordId={recordId}
-                                    email={email || ''}
+                            {method === null ? (
+                                <PaymentMethodSelector
+                                    selected={selectedMethod}
+                                    onSelect={setSelectedMethod}
+                                    onContinue={handleContinue}
+                                    busy={isPreparing || status.paymentStatus === 'processing'}
                                 />
-                            </Elements>
+                            ) : (
+                                <Elements key={method} stripe={stripePromise} options={options}>
+                                    <CheckoutForm
+                                        recordId={recordId}
+                                        email={email || ''}
+                                        zipCode={zipCode}
+                                        bypassCcSurcharge={bypassCcSurcharge}
+                                        method={method}
+                                        status={status}
+                                        yeeldTransactionIdRef={yeeldTransactionIdRef}
+                                        onChangeMethod={() => setMethod(null)}
+                                        onInvoicePrepared={() => markInvoiceReady('card')}
+                                        onInvoicePrepareFailed={refreshDueInvoices}
+                                    />
+                                </Elements>
+                            )}
                         </div>
+                    )}
+
+                    {status.showStatusModal && status.paymentStatus !== 'idle' && status.message && (
+                        <PaymentStatusModal
+                            status={status.paymentStatus}
+                            message={status.message}
+                            onClose={status.paymentStatus === 'failed' ? status.clearStatus : undefined}
+                        />
                     )}
                 </div>
             </div>

@@ -118,57 +118,6 @@ export class ZohoService {
 		}
 	}
 
-	async getRecords(): Promise<Record<string, any>> {
-		try {
-			const accessToken = await this.getAccessToken();
-			const { creatorUrl, applicationName, reportName } = this.zohoConfig;
-
-			const url = `${creatorUrl}/creator/v2.1/data/thewellrecruiting/${applicationName}/report/${reportName}`;
-
-			this.logger.log(`Fetching records: From ${reportName} in ${applicationName}`);
-
-			const response = await firstValueFrom(
-				this.httpService.get<ZohoRecordResponse>(url, {
-					headers: {
-						'Authorization': `Zoho-oauthtoken ${accessToken}`,
-						'Content-Type': 'application/json',
-						'Accept': 'application/json',
-					},
-				}),
-			);
-
-			if (response.data.code !== 3000) {
-				this.logger.error(`Zoho API error: ${response.data.message}`);
-				throw new BadRequestException(`Failed to fetch record: ${response.data.message}`);
-			}
-
-			this.logger.log(`Successfully fetched records`);
-			return response.data.data;
-		} catch (error) {
-			if (error instanceof BadRequestException) {
-				throw error;
-			}
-
-			const { applicationName, reportName } = this.zohoConfig;
-
-			this.logger.error('Error fetching records from Zoho Creator', {
-				reportName,
-				applicationName,
-				error: error.response?.data || error.message,
-			});
-
-			if (error.response?.status === 401) {
-				throw new InternalServerErrorException('Authentication failed with Zoho Creator');
-			}
-
-			if (error.response?.status === 404) {
-				throw new BadRequestException('Record not found or invalid parameters');
-			}
-
-			throw new InternalServerErrorException('Failed to fetch record from Zoho Creator');
-		}
-	}
-
 	async updateRecord(
 		recordId: string,
 		data: Record<string, any>,

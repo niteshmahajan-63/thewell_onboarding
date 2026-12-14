@@ -35,7 +35,8 @@ export const useOnboarding = (recordId: string) => {
             const pandadoc_session_id = response.data.pandadoc_session_id
             setEmail(record.Customer_Email || null)
             setZipCode(record.zipCode || null)
-            setBypassCcSurcharge(String(record.Bypass_CC_Surcharge ?? '').trim().toLowerCase() === 'yes')
+            // Computed by the backend: Zoho Bypass_CC_Surcharge = Yes, or an old link (created before the cutoff).
+            setBypassCcSurcharge(record.surchargeBypassed === true)
 
             setOnboardingConfig(record)
             setDeactivatedLink(record.Deactivated_Link)

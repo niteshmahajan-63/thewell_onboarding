@@ -19,26 +19,16 @@ export interface OnboardingRecordResponse {
     };
 }
 
+/** The trimmed record returned by get-record (backend OnboardingService.PUBLIC_RECORD_FIELDS). */
 export interface OnboardingRecord {
     Stripe_Required: string;
-    Deal_ID: string;
     PandaDoc_ID: string;
-    Payment_Link: string;
-    Contact_Name: string;
-    Intake_Meeting_Required: string;
-    Agreement_Name: string;
     Agreement_Required: string;
-    Contact_ID: string;
-    Deal_Name: string;
-    Company_ID: string;
     Company_Name: string;
-    ID: string;
-    Agreement_ID: string;
-    dbId: number
     /** Zoho Zip_Code, normalized by the backend (leading zeros restored). */
     zipCode: string | null;
-    /** Zoho "Yes" / "No": "Yes" turns the credit card surcharge off for this client. */
-    Bypass_CC_Surcharge?: string | null;
+    /** Set by the backend: true when this client gets no credit card surcharge (Zoho Bypass_CC_Surcharge = Yes, or an old link). */
+    surchargeBypassed?: boolean;
     Amount: number;
     Calendly_Booking_URL: {
         url: string;

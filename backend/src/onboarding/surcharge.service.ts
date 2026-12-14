@@ -5,7 +5,7 @@ import { StripeService } from '../services/stripe.service';
 import { YeeldService, YeeldSurchargeResult } from '../services/yeeld.service';
 
 export const SURCHARGE_UNAVAILABLE_MESSAGE =
-	'We could not calculate the credit card surcharge right now. Please try again, or pay with a debit card, ACH or bank transfer.';
+	'We apologize but this invoice is not currently available. Please check back later today.';
 
 export interface SurchargeQuote {
 	baseAmount: number;

@@ -70,7 +70,10 @@ export class OnboardingService {
 			microdepositUrl: zohoRecord.Microdeposit_URL || {},
 			zipCode: OnboardingService.normalizeZipCode(zohoRecord.Zip_Code),
 			bypassCcSurcharge: zohoRecord.Bypass_CC_Surcharge || null,
+			zohoAddedTime: zohoRecord.Added_Time || null,
 		};
+		// Computed from the fresh Zoho values so the frontend gets it even if the upsert fails.
+		const surchargeBypassed = isSurchargeBypassed(clientData);
 
 		try {
 			// Upsert the record in the database using the repository
@@ -83,11 +86,11 @@ export class OnboardingService {
 
 			// Return the combined data (with database id and the normalized zip code included).
 			// The frontend sends zipCode to Stripe as the card billing ZIP instead of asking for it.
-			return { ...zohoRecord, dbId: savedClient.id, zipCode: clientData.zipCode };
+			return { ...zohoRecord, dbId: savedClient.id, zipCode: clientData.zipCode, surchargeBypassed };
 		} catch (error) {
 			this.logger.error(`Failed to save/update record in database: ${error.message}`);
 			// Return the Zoho data even if database operation fails
-			return { ...zohoRecord, zipCode: clientData.zipCode };
+			return { ...zohoRecord, zipCode: clientData.zipCode, surchargeBypassed };
 		}
 	}
 
@@ -135,15 +138,6 @@ export class OnboardingService {
 				}
 			}
 		}
-	}
-
-	/**
-	 * Fetches all records from the database
-	 * @returns {Promise<Record<string, any>>} - The records data
-	 * @throws {Error} - If there is an error during the fetch operation
-	 */
-	async getRecords(): Promise<Record<string, any>> {
-		return this.zohoService.getRecords();
 	}
 
 	/**
@@ -439,6 +433,33 @@ export class OnboardingService {
 	 * @return {Promise<{ record: Record<string, any>, steps: any[], pandadoc_session_id: string }>} - The record data and onboarding steps
 	 * @throws {Error} - If there is an error during the fetch operation
 	 */
+	/**
+	 * Only the record fields the payment page uses (frontend/src/hooks/useOnboarding.ts). Internal Zoho
+	 * fields (Stripe customer, deal/contact/company IDs, Added_Time, Bypass_CC_Surcharge, ...) are not
+	 * sent to the browser. Add a field here only when the frontend reads it.
+	 */
+	static readonly PUBLIC_RECORD_FIELDS = [
+		'Customer_Email',
+		'zipCode',
+		'surchargeBypassed',
+		'Deactivated_Link',
+		'Company_Name',
+		'Amount',
+		'Calendly_Booking_URL',
+		'Agreement_Required',
+		'PandaDoc_ID',
+		'Custom_Pandadoc_URL',
+		'Stripe_Required',
+	] as const;
+
+	static toPublicRecord(record: Record<string, any>): Record<string, any> {
+		const publicRecord: Record<string, any> = {};
+		for (const field of OnboardingService.PUBLIC_RECORD_FIELDS) {
+			if (field in record) publicRecord[field] = record[field];
+		}
+		return publicRecord;
+	}
+
 	async getRecordWithSteps(recordId: string): Promise<{ record: Record<string, any>, steps: any[], pandadoc_session_id: string }> {
 		this.logger.log(`Fetching record data and steps for record: ${recordId}`);
 
@@ -448,7 +469,7 @@ export class OnboardingService {
 			// Deactivated link: frontend shows the expired screen, so skip PandaDoc/Stripe calls
 			if (record.Deactivated_Link === 'true') {
 				this.logger.log(`Record ${recordId} has a deactivated link, skipping further processing`);
-				return { record, steps: [], pandadoc_session_id: null };
+				return { record: OnboardingService.toPublicRecord(record), steps: [], pandadoc_session_id: null };
 			}
 
 			let pandadoc_session_id = null;
@@ -483,7 +504,7 @@ export class OnboardingService {
 
 			const steps = await this.getOnboardingSteps(recordId);
 
-			return { record, steps, pandadoc_session_id };
+			return { record: OnboardingService.toPublicRecord(record), steps, pandadoc_session_id };
 		} catch (error) {
 			this.logger.error(`Failed to fetch record with steps for ${recordId}: ${error.message}`);
 			throw error;

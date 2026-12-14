@@ -38,6 +38,7 @@ model Client {
   microdepositUrl            Json?    @map("microdeposit_url")
   zipCode                    String?  @map("zip_code")
   bypassCcSurcharge          String?  @map("bypass_cc_surcharge")
+  zohoAddedTime              String?  @map("zoho_added_time")
 
   @@map("clients")
 }

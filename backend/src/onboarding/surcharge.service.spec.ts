@@ -1,4 +1,4 @@
-import { SurchargeService, isSurchargeBypassed } from './surcharge.service';
+import { SurchargeService, isSurchargeBypassed, isOldLink, parseZohoDateTime } from './surcharge.service';
 
 describe('SurchargeService bypass (Zoho Bypass_CC_Surcharge)', () => {
 	const creditCardToken = {
@@ -9,8 +9,8 @@ describe('SurchargeService bypass (Zoho Bypass_CC_Surcharge)', () => {
 		},
 	};
 
-	const build = (bypassCcSurcharge: string | null) => {
-		const onboardingRepository = { findRecordById: jest.fn().mockResolvedValue({ amount: '100.00', zipCode: '89104', bypassCcSurcharge }) };
+	const build = (bypassCcSurcharge: string | null, zohoAddedTime?: string | null) => {
+		const onboardingRepository = { findRecordById: jest.fn().mockResolvedValue({ amount: '100.00', zipCode: '89104', bypassCcSurcharge, zohoAddedTime }) };
 		const stripeService = { retrieveConfirmationToken: jest.fn().mockResolvedValue(creditCardToken) };
 		const yeeldService = { calculateSurcharge: jest.fn().mockResolvedValue({ surcharge: 300, rate: 3, transactionId: 'yt_1' }) };
 		const service = new SurchargeService(onboardingRepository as any, stripeService as any, yeeldService as any);
@@ -37,5 +37,80 @@ describe('SurchargeService bypass (Zoho Bypass_CC_Surcharge)', () => {
 		expect(isSurchargeBypassed({ bypassCcSurcharge: 'No' })).toBe(false);
 		expect(isSurchargeBypassed({ bypassCcSurcharge: null })).toBe(false);
 		expect(isSurchargeBypassed(null)).toBe(false);
+	});
+
+	it('does not surcharge a credit card or call Yeeld for an old link (Added_Time before the cutoff)', async () => {
+		const { service, yeeldService } = build('No', '13-Dec-2026 23:59:59');
+		const quote = await service.quote('rec', 'ctoken');
+		expect(yeeldService.calculateSurcharge).not.toHaveBeenCalled();
+		expect(quote).toMatchObject({ baseAmount: 10000, surcharge: 0, total: 10000, surchargeRate: null, yeeldTransactionId: null, paymentMethodType: 'card' });
+	});
+
+	it('surcharges a credit card for a new link with no bypass flag', async () => {
+		const { service, yeeldService } = build(null, '14-Dec-2026 00:27:12');
+		const quote = await service.quote('rec', 'ctoken');
+		expect(yeeldService.calculateSurcharge).toHaveBeenCalled();
+		expect(quote).toMatchObject({ baseAmount: 10000, surcharge: 300, total: 10300, yeeldTransactionId: 'yt_1' });
+	});
+});
+
+describe('parseZohoDateTime', () => {
+	it('converts the Zoho Added_Time format to a sortable string', () => {
+		expect(parseZohoDateTime('14-Dec-2026 00:27:12')).toBe('2026-12-14 00:27:12');
+	});
+
+	it('pads a 1-digit day and hour', () => {
+		expect(parseZohoDateTime('5-Dec-2026 9:05:00')).toBe('2026-12-05 09:05:00');
+	});
+
+	it('tolerates surrounding and extra whitespace', () => {
+		expect(parseZohoDateTime('  14-Dec-2026 00:27:12  ')).toBe('2026-12-14 00:27:12');
+		expect(parseZohoDateTime('14-Dec-2026    00:27:12')).toBe('2026-12-14 00:27:12');
+	});
+
+	it('returns null for other formats and missing values', () => {
+		expect(parseZohoDateTime('2026-12-14')).toBeNull();
+		expect(parseZohoDateTime('')).toBeNull();
+		expect(parseZohoDateTime(null)).toBeNull();
+		expect(parseZohoDateTime(undefined)).toBeNull();
+		expect(parseZohoDateTime('14-Dec-2026 12:27:12 AM')).toBeNull();
+	});
+});
+
+describe('isOldLink', () => {
+	it('is true just before the cutoff', () => {
+		expect(isOldLink({ zohoAddedTime: '13-Dec-2026 23:59:59' })).toBe(true);
+	});
+
+	it('is false at and after the cutoff', () => {
+		expect(isOldLink({ zohoAddedTime: '14-Dec-2026 00:00:00' })).toBe(false);
+		expect(isOldLink({ zohoAddedTime: '14-Dec-2026 00:27:12' })).toBe(false);
+	});
+
+	it('is false (surcharge applies) when Added_Time is missing or unparseable', () => {
+		expect(isOldLink({ zohoAddedTime: null })).toBe(false);
+		expect(isOldLink({})).toBe(false);
+		expect(isOldLink(null)).toBe(false);
+		expect(isOldLink(undefined)).toBe(false);
+		expect(isOldLink({ zohoAddedTime: 'garbage' })).toBe(false);
+	});
+});
+
+describe('isSurchargeBypassed (flag or old link)', () => {
+	const newLink = '14-Dec-2026 00:27:12';
+
+	it('bypasses an old link even when the flag is No', () => {
+		expect(isSurchargeBypassed({ bypassCcSurcharge: 'No', zohoAddedTime: '13-Dec-2026 10:00:00' })).toBe(true);
+	});
+
+	it('bypasses a new link when the flag is Yes', () => {
+		expect(isSurchargeBypassed({ bypassCcSurcharge: 'Yes', zohoAddedTime: newLink })).toBe(true);
+	});
+
+	it('does not bypass a new link without the flag', () => {
+		expect(isSurchargeBypassed({ bypassCcSurcharge: null, zohoAddedTime: newLink })).toBe(false);
+		expect(isSurchargeBypassed({ bypassCcSurcharge: '', zohoAddedTime: newLink })).toBe(false);
+		expect(isSurchargeBypassed({ bypassCcSurcharge: '   ', zohoAddedTime: newLink })).toBe(false);
+		expect(isSurchargeBypassed({ bypassCcSurcharge: undefined, zohoAddedTime: newLink })).toBe(false);
 	});
 });

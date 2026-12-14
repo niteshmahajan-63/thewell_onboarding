@@ -32,18 +32,6 @@ export class OnboardingController {
 		}
 	}
 
-	@Get('records')
-	async getRecords(): Promise<ApiResponse<Record<string, any>>> {
-		try {
-			const data = await this.onboardingService.getRecords();
-
-			return createSuccessResponse(data, 'Records retrieved successfully');
-		} catch (error) {
-			this.logger.error(`Failed to fetch records:`, error.message);
-			throw error;
-		}
-	}
-
 	@Post('complete-step')
 	async completeStep(
 		@Body() completeStepDto: CompleteStepDto,

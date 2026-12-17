@@ -53,10 +53,11 @@ export const useOnboarding = (recordId: string) => {
                 setcustomPandadocUrl(record.Custom_Pandadoc_URL.value);
             }
 
-            if (record.Agreement_Required === "No" && record.Stripe_Required === "No") {
-                setCurrentStep(3);
-            } else if (record.Agreement_Required === "No") {
-                setCurrentStep(2);
+            // Start on the first step that isn't completed (steps come ordered from the backend).
+            // If all are completed, use the last one so the "all completed" screen still shows.
+            const startStep = steps.find(step => !step.isCompleted) ?? steps[steps.length - 1]
+            if (startStep) {
+                setCurrentStep(Number(startStep.id))
             }
 
             if (record.Stripe_Required === "Yes") {

@@ -15,20 +15,15 @@ interface StepIndicatorProps {
 }
 
 const StepIndicator: React.FC<StepIndicatorProps> = ({ steps, currentStep, completedSteps }) => {
-    const compareStepId = (stepId: string | number, value: number): boolean => {
-        const numericId = typeof stepId === 'string' ? parseInt(stepId, 10) : stepId;
-        return !isNaN(numericId) && numericId === value;
-    };
+    // Compare by position in the list, not by DB id, so gaps/other id values still work
+    const currentIndex = steps.findIndex(step => String(step.id) === String(currentStep));
+    const indexOf = (stepId: string | number): number => steps.findIndex(step => String(step.id) === String(stepId));
 
-    const isCurrentGreaterThan = (stepId: string | number): boolean => {
-        const numericId = typeof stepId === 'string' ? parseInt(stepId, 10) : stepId;
-        return !isNaN(numericId) && currentStep > numericId;
-    };
+    const compareStepId = (stepId: string | number, value: number): boolean => String(stepId) === String(value);
 
-    const isCurrentGreaterOrEqual = (stepId: string | number): boolean => {
-        const numericId = typeof stepId === 'string' ? parseInt(stepId, 10) : stepId;
-        return !isNaN(numericId) && currentStep >= numericId;
-    };
+    const isCurrentGreaterThan = (stepId: string | number): boolean => currentIndex > indexOf(stepId);
+
+    const isCurrentGreaterOrEqual = (stepId: string | number): boolean => currentIndex >= indexOf(stepId);
 
     return (
         <div className="flex flex-row items-center justify-between w-full max-w-4xl mx-auto mt-4 sm:mt-8 mb-4 sm:mb-8 px-4 sm:px-6 overflow-x-auto pb-4">

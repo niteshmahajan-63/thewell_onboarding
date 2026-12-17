@@ -142,8 +142,11 @@ export class OnboardingService {
 
 	/**
 	 * Creates (or keeps) the due invoice once the customer has chosen a payment method.
-	 * Card needs a ConfirmationToken so the credit card surcharge can be quoted; ACH and
-	 * bank transfer are never surcharged and use the base amount.
+	 * Card with a ConfirmationToken quotes the credit card surcharge. Card without a token (called when
+	 * the card screen opens, so the invoice can be downloaded before card entry) keeps the open card
+	 * invoice if there is one (it may already carry a surcharge from an earlier visit), otherwise it
+	 * prepares a card invoice at the base amount; entering a credit card later replaces it.
+	 * ACH and bank transfer are never surcharged and use the base amount.
 	 */
 	async prepareInvoice(dto: PrepareInvoiceDto): Promise<PreparedInvoice> {
 		return this.withRecordLock(dto.recordId, () => this.prepareInvoiceLocked(dto));
@@ -151,12 +154,27 @@ export class OnboardingService {
 
 	private async prepareInvoiceLocked(dto: PrepareInvoiceDto): Promise<PreparedInvoice> {
 		const { recordId, method, confirmationTokenId } = dto;
-		if (method === 'card' && !confirmationTokenId) {
-			throw new BadRequestException('Card details are required to prepare the invoice.');
-		}
 
 		const existing = await this.onboardingRepository.getStripePaymentRecord(recordId);
 		OnboardingService.assertNotPaid(existing);
+
+		if (method === 'card' && !confirmationTokenId) {
+			// The frontend uses this result only for invoiceId (to offer the download), never for the amount;
+			// the amount is quoted again once the card is entered.
+			const baseQuote = await this.surchargeService.baseQuote(recordId);
+			if (existing?.cardInvoiceId) {
+				const cardInvoice = await this.stripeService.getInvoice(existing.cardInvoiceId);
+				if (cardInvoice.status === 'open' && cardInvoice.metadata?.source === INVOICE_SOURCE_TAG) {
+					const kept = await this.keptCardInvoiceQuote(recordId, cardInvoice, baseQuote, existing);
+					if (kept) {
+						// Left untouched: the final total is settled once the card is entered.
+						return { quote: kept, invoiceId: cardInvoice.id };
+					}
+				}
+			}
+			const { invoice } = await this.ensureInvoice(recordId, existing, baseQuote, 'card');
+			return { quote: baseQuote, invoiceId: invoice.id };
+		}
 
 		const quote = method === 'card'
 			? await this.surchargeService.quote(recordId, confirmationTokenId, dto.yeeldTransactionId)
@@ -165,6 +183,42 @@ export class OnboardingService {
 		const { invoice } = await this.ensureInvoice(recordId, existing, quote, method === 'card' ? 'card' : 'bank');
 		return { quote, invoiceId: invoice.id };
 	}
+
+	/**
+	 * Whether the open card invoice can still be offered before card entry, and the quote matching it.
+	 * Kept when it is at the base total, or (client not bypassed) when its Engagement Setup Fee equals the
+	 * current base fee, i.e. only a credit card surcharge was added on top. Otherwise null: the invoice
+	 * is stale (bypass turned on, or the fee changed in Zoho) and gets replaced.
+	 */
+	private async keptCardInvoiceQuote(
+		recordId: string,
+		invoice: Stripe.Invoice,
+		baseQuote: SurchargeQuote,
+		existing: any,
+	): Promise<SurchargeQuote | null> {
+		if (invoice.amount_due === baseQuote.total) {
+			return baseQuote;
+		}
+		const baseFee = invoice.lines?.data?.find((line) => line.description === OnboardingService.BASE_FEE_DESCRIPTION)?.amount;
+		if (baseFee !== baseQuote.baseAmount || invoice.amount_due < baseFee) {
+			return null;
+		}
+		const record = await this.onboardingRepository.findRecordById(recordId);
+		if (isSurchargeBypassed(record)) {
+			return null;
+		}
+		return {
+			baseAmount: baseFee,
+			surcharge: invoice.amount_due - baseFee,
+			total: invoice.amount_due,
+			surchargeRate: existing?.surchargePercentage ?? null,
+			yeeldTransactionId: invoice.metadata?.yeeldTransactionId ?? null,
+			paymentMethodType: 'card',
+		};
+	}
+
+	/** Description of the base fee line on invoices created by StripeService.createSurchargedInvoice. */
+	private static readonly BASE_FEE_DESCRIPTION = 'Engagement Setup Fee';
 
 	/**
 	 * Pays the onboarding fee with a ConfirmationToken from the deferred Payment Element.

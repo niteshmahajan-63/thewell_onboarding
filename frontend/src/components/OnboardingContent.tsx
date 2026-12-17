@@ -99,11 +99,13 @@ const OnboardingContent: React.FC = () => {
 					setCurrentStep={setCurrentStep}
 				/>
 			)} */}
-			<StepIndicator
-				steps={steps}
-				currentStep={currentStep}
-				completedSteps={completedSteps}
-			/>
+			{steps.length > 0 && (
+				<StepIndicator
+					steps={steps}
+					currentStep={currentStep}
+					completedSteps={completedSteps}
+				/>
+			)}
 			{nextAction ? <NextAction /> : (
 				<OnboardingForm
 					currentStep={currentStep}

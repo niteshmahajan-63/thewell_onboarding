@@ -41,6 +41,7 @@ interface CheckoutFormProps {
     onInvoicePrepared: () => void;
     /** Reloads which invoices exist, after a failed prepare-invoice may have replaced one. */
     onInvoicePrepareFailed: () => void;
+    /** Tells the parent whether the card review (final total) is on screen. */
 }
 
 interface Appearance extends StripeAppearance {
@@ -69,6 +70,25 @@ const paymentErrorMessage = (err: unknown): string => {
         return SURCHARGE_UNAVAILABLE_MESSAGE;
     }
     return err instanceof Error ? err.message : 'An unexpected payment error occurred.';
+};
+
+/**
+ * Opens a blank tab synchronously in the click handler, so Safari/iOS (and Chrome after a slow request)
+ * do not block it as a popup; the invoice URL is loaded into it once known.
+ */
+const openPendingTab = (): Window | null => {
+    const tab = window.open('', '_blank');
+    // The external invoice page must not get a handle back to this page (reverse tabnabbing).
+    if (tab) tab.opener = null;
+    return tab;
+};
+
+const showInTab = (tab: Window | null, url: string) => {
+    if (tab) {
+        tab.location.href = url;
+    } else {
+        window.location.assign(url);
+    }
 };
 
 /** ACH and bank transfer share one invoice; card has its own. */
@@ -576,6 +596,9 @@ const StripeCheckout: React.FC<StripeCheckoutProps> = ({ handleStepComplete }) =
     // so the card invoice is offered again after switching method or reloading. Only the invoice for the
     // method on screen is offered, so an ACH invoice is not downloaded on the card step.
     const [dueInvoices, setDueInvoices] = useState<DueInvoices>({ card: false, bank: false });
+    // True once the card review (final total, surcharge known) is on screen.
+    const [isBaseInvoiceLoading, setIsBaseInvoiceLoading] = useState(false);
+    const [invoiceError, setInvoiceError] = useState<string | null>(null);
     const yeeldTransactionIdRef = useRef<string | null>(null);
     const status = usePaymentStatus(recordId, handleStepComplete);
 
@@ -606,41 +629,89 @@ const StripeCheckout: React.FC<StripeCheckoutProps> = ({ handleStepComplete }) =
         setDueInvoices((prev) => ({ ...prev, [invoiceGroup(choice)]: true }));
 
     const handleContinue = async () => {
-        if (selectedMethod !== 'card') {
-            // ACH and bank transfer have no surcharge, so the due invoice can be prepared right away.
-            setIsPreparing(true);
-            status.clearStatus();
-            try {
-                await prepareInvoice({ recordId, method: selectedMethod });
-                markInvoiceReady(selectedMethod);
-            } catch (err) {
-                console.error('Prepare invoice error:', err);
+        // ACH and bank transfer have no surcharge, so their due invoice is final right away. Card gets an
+        // invoice at the base amount (or keeps its open one) so it can be downloaded before card entry;
+        // entering a credit card replaces it with the surcharged total.
+        setIsPreparing(true);
+        setInvoiceError(null);
+        status.clearStatus();
+        try {
+            await prepareInvoice({ recordId, method: selectedMethod });
+            markInvoiceReady(selectedMethod);
+        } catch (err) {
+            console.error('Prepare invoice error:', err);
+            if (selectedMethod !== 'card') {
                 refreshDueInvoices();
                 status.showFailure(paymentErrorMessage(err));
                 return;
-            } finally {
-                setIsPreparing(false);
             }
+            // Card can still be paid: the invoice is prepared again once the card is entered, and the
+            // Download button stays hidden until then (an older card invoice may be stale).
+            setDueInvoices((prev) => ({ ...prev, card: false }));
+        } finally {
+            setIsPreparing(false);
         }
         setMethod(selectedMethod);
     };
 
     // Download Invoice is shown only once a due invoice exists for the method on screen.
     const isInvoiceReady = method !== null && dueInvoices[invoiceGroup(method)];
+    // On the method screen the button is always offered; the base invoice is prepared on click.
+    const isMethodScreen = method === null;
+    const showDownloadButton = isMethodScreen || isInvoiceReady;
 
     const handleDownloadInvoice = async () => {
         if (!isInvoiceReady || method === null) return;
+        const tab = openPendingTab();
+        setInvoiceError(null);
         try {
             const data = await downloadInvoice(recordId, method);
-            if (data?.data) {
-                window.open(data.data, '_blank');
-            } else {
-                console.error('Download invoice returned no URL');
+            if (!data?.data) {
+                throw new Error('Download invoice returned no URL');
             }
+            showInTab(tab, data.data);
         } catch (err) {
+            tab?.close();
             console.error('Error downloading invoice:', err);
+            // The invoice may be gone (e.g. voided in the Dashboard): reload which invoices exist so the
+            // button state matches.
+            refreshDueInvoices();
+            setInvoiceError('We could not load your invoice. Please try again.');
         }
     };
+
+    const handleChangeMethod = () => {
+        setInvoiceError(null);
+        setMethod(null);
+    };
+
+    // Method screen: the base invoice (Engagement Setup Fee only) through the no-surcharge path. It reuses an
+    // open base invoice of either method, so it is normally the same invoice the card page offers later.
+    // The card path is not used here: after a credit card quote it would return the surcharged card invoice.
+    const handleDownloadBaseInvoice = async () => {
+        if (isBaseInvoiceLoading) return;
+        const tab = openPendingTab();
+        setIsBaseInvoiceLoading(true);
+        setInvoiceError(null);
+        try {
+            await prepareInvoice({ recordId, method: 'us_bank_account' });
+            markInvoiceReady('us_bank_account');
+            const data = await downloadInvoice(recordId, 'us_bank_account');
+            if (!data?.data) {
+                throw new Error('Download invoice returned no URL');
+            }
+            showInTab(tab, data.data);
+        } catch (err) {
+            tab?.close();
+            console.error('Error downloading base invoice:', err);
+            refreshDueInvoices();
+            setInvoiceError('We could not load your invoice. Please try again.');
+        } finally {
+            setIsBaseInvoiceLoading(false);
+        }
+    };
+
+    const isDownloadDisabled = isMethodScreen && (isBaseInvoiceLoading || isPreparing);
 
     return (
         <div className="w-full min-h-screen flex flex-col lg:flex-row bg-gray-50 overflow-x-hidden">
@@ -680,22 +751,30 @@ const StripeCheckout: React.FC<StripeCheckoutProps> = ({ handleStepComplete }) =
                                 alt="Visual Card"
                                 className="w-full max-w-[30rem] h-auto aspect-[16/9] object-cover rounded-2xl shadow-2xl border border-white/20 bg-white/10 backdrop-blur-sm"
                             />
-                            {isInvoiceReady && (
+                            {showDownloadButton && (
                             <button
-                                className="absolute top-4 left-1/2 transform -translate-x-1/2 px-3 sm:px-4 py-1.5 sm:py-2 rounded-full shadow-lg transition-all duration-200 text-sm sm:text-base font-medium"
+                                type="button"
+                                className="absolute top-4 left-1/2 transform -translate-x-1/2 px-3 sm:px-4 py-1.5 sm:py-2 rounded-full shadow-lg transition-all duration-200 text-sm sm:text-base font-medium disabled:opacity-70 disabled:cursor-not-allowed"
                                 style={{
                                     backgroundColor: '#BE9E44',
                                     color: '#fff',
                                     transition: 'background-color 0.2s ease-in-out'
                                 }}
-                                onMouseOver={(e) => e.currentTarget.style.backgroundColor = '#967D35'}
+                                onMouseOver={(e) => { if (!isDownloadDisabled) e.currentTarget.style.backgroundColor = '#967D35' }}
                                 onMouseOut={(e) => e.currentTarget.style.backgroundColor = '#BE9E44'}
-                                onClick={handleDownloadInvoice}
+                                onClick={isMethodScreen ? handleDownloadBaseInvoice : handleDownloadInvoice}
+                                disabled={isDownloadDisabled}
+                                aria-busy={isMethodScreen && isBaseInvoiceLoading}
                             >
-                                Download Invoice
+                                {isMethodScreen && isBaseInvoiceLoading ? 'Preparing invoice...' : 'Download Invoice'}
                             </button>
                             )}
                         </div>
+                        {invoiceError && (
+                            <p role="alert" className="-mt-3 mb-6 w-full max-w-[30rem] px-4 sm:px-0 text-xs text-red-600 text-center">
+                                {invoiceError}
+                            </p>
+                        )}
                     </div>
                 </div>
 
@@ -730,7 +809,7 @@ const StripeCheckout: React.FC<StripeCheckoutProps> = ({ handleStepComplete }) =
                                     selected={selectedMethod}
                                     onSelect={setSelectedMethod}
                                     onContinue={handleContinue}
-                                    busy={isPreparing || status.paymentStatus === 'processing'}
+                                    busy={isPreparing || isBaseInvoiceLoading || status.paymentStatus === 'processing'}
                                 />
                             ) : (
                                 <Elements key={method} stripe={stripePromise} options={options}>
@@ -742,7 +821,7 @@ const StripeCheckout: React.FC<StripeCheckoutProps> = ({ handleStepComplete }) =
                                         method={method}
                                         status={status}
                                         yeeldTransactionIdRef={yeeldTransactionIdRef}
-                                        onChangeMethod={() => setMethod(null)}
+                                        onChangeMethod={handleChangeMethod}
                                         onInvoicePrepared={() => markInvoiceReady('card')}
                                         onInvoicePrepareFailed={refreshDueInvoices}
                                     />

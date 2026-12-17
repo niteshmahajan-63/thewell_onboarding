@@ -144,10 +144,27 @@ const OnboardingForm: React.FC<OnboardingFormProps> = ({
         )
     }
 
+    // No steps for this client (all Zoho flags off), or an unexpected step mismatch
     if (!currentStepObject) {
         return (
-            <div className="text-center py-16">
-                <p className="text-gray-300">Invalid step configuration</p>
+            <div className="w-full mx-auto space-y-4 sm:space-y-8 px-4 sm:px-0">
+                <Card className="w-full bg-white border-gray-300 overflow-hidden">
+                    <CardHeader className="bg-well-gold w-full">
+                        <CardTitle className="text-center text-[#1A1A1A] font-bold text-lg sm:text-xl">
+                            Nothing to Do Right Now
+                        </CardTitle>
+                    </CardHeader>
+                    <CardContent className="p-4 sm:p-6 min-h-[300px] sm:min-h-[400px] flex items-center justify-center bg-white w-full">
+                        <div className="text-center w-full">
+                            <div className="bg-well-gold rounded-xl p-4 sm:p-12 max-w-md mx-auto border-2">
+                                <p className="text-base sm:text-lg text-[#1A1A1A]">
+                                    There are no onboarding steps for you right now. If you think this is a mistake, please{' '}
+                                    <a href="mailto:info@emailthewell.com" className="underline font-semibold">contact us</a>.
+                                </p>
+                            </div>
+                        </div>
+                    </CardContent>
+                </Card>
             </div>
         )
     }
